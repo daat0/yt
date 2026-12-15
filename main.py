@@ -104,11 +104,11 @@ def _run_ydl_with_clients(video_id: str, clients: List[str]) -> Dict[str, Any]:
 
 def extract_audio_sync(video_id: str) -> Dict[str, Any]:
     errors = []
-    for clients in (["mweb", "web"], ["android_vr"], ["tv"], ["ios"]):
+    for clients in (["android_vr"], ["mweb", "web"], ["tv"], ["ios"]):
         try:
             return _run_ydl_with_clients(video_id, clients)
         except Exception as e:
-            errors.append(f"[{','.join(clients)}] {str(e)[:140]}")
+            errors.append(f"[{','.join(clients)}] {str(e)[:160]}")
     raise RuntimeError(" | ".join(errors))
 
 
@@ -131,8 +131,8 @@ async def debug_stream(video_id: str):
     pot_ok = False
     try:
         async with httpx.AsyncClient(timeout=2.0) as c:
-            r = await c.get("http://127.0.0.1:4416/ping")
-            pot_ok = r.status_code < 500
+            await c.get("http://127.0.0.1:4416/ping")
+            pot_ok = True
     except Exception:
         pass
 
