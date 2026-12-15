@@ -1,15 +1,18 @@
 import os
 import re
 import glob
+import json
 import subprocess
 import asyncio
+from urllib.parse import quote
 from typing import Optional, Dict, Any, List
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+import httpx
 from ytmusicapi import YTMusic
 
-app = FastAPI(title="Metrolist YTM Backend")
+app = FastAPI(title="Metrolist YTM + Soundcloak Hybrid Backend")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -22,6 +25,7 @@ ytm = YTMusic(language="ja")
 COOKIE_PATH = "/tmp/cookies.txt"
 CACHE_DIR = "/tmp/ytm_cache"
 MAX_CACHE_FILES = 15
+SOUNDCLOAK_URL = os.environ.get("SOUNDCLOAK_URL", "https://soundcloak-e584.onrender.com").rstrip("/")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 IN_FLIGHT: Dict[str, asyncio.Task] = {}
@@ -65,7 +69,7 @@ def cleanup_cache():
             pass
 
 
-def _run_ytdlp_cli(source_video_id: str, save_as_id: str, clients: List[str], fmt: str) -> str:
+def _run_ytdlp_cli(source_video_id: str, save_as_id: str, clients: Optional[List[str]], fmt: str) -> str:
     final_path = f"{CACHE_DIR}/{save_as_id}.m4a"
     part_prefix = f"{CACHE_DIR}/{save_as_id}.part"
 
@@ -81,12 +85,13 @@ def _run_ytdlp_cli(source_video_id: str, save_as_id: str, clients: List[str], fm
         "--no-warnings",
         "--js-runtimes", "node",
         "--remote-components", "ejs:github",
-        "--extractor-args", f"youtube:player_client={','.join(clients)}",
         "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
         "-f", fmt,
         "-x", "--audio-format", "m4a", "--audio-quality", "192K",
         "-o", f"{part_prefix}.%(ext)s",
     ]
+    if clients:
+        cmd.extend(["--extractor-args", f"youtube:player_client={','.join(clients)}"])
 
     if os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0:
         cmd.extend(["--cookies", COOKIE_PATH])
@@ -112,63 +117,179 @@ def _run_ytdlp_cli(source_video_id: str, save_as_id: str, clients: List[str], fm
 
 def _try_all_clients(source_video_id: str, save_as_id: str, errors: List[str]) -> Optional[str]:
     attempts = [
-        (["android_vr"], "18/bestaudio[ext=m4a]/bestaudio/best"),
+        (None, "18/bestaudio[ext=m4a]/bestaudio/best"),
         (["mweb", "web"], "bestaudio[ext=m4a]/bestaudio/18/best"),
+        (["android_vr"], "18/bestaudio/best"),
         (["tv"], "18/bestaudio/best"),
-        (["ios"], "bestaudio/18/best"),
     ]
     for clients, fmt in attempts:
         try:
             return _run_ytdlp_cli(source_video_id, save_as_id, clients, fmt)
         except Exception as e:
-            errors.append(f"[{source_video_id}:{','.join(clients)}] {e}")
+            label = ",".join(clients) if clients else "auto"
+            errors.append(f"[{source_video_id}:{label}] {e}")
+    return None
+
+
+def _search_normal_youtube(query: str, original_id: str, target_dur: int) -> List[str]:
+    cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", f"ytsearch5:{query}"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    try:
+        data = json.loads(proc.stdout)
+        entries = data.get("entries") or []
+        out = []
+        for e in entries:
+            vid = e.get("id")
+            dur = int(e.get("duration") or 0)
+            if not vid or vid == original_id:
+                continue
+            if target_dur > 0 and dur > 0 and abs(dur - target_dur) > 60:
+                continue
+            out.append(vid)
+        return out[:2]
+    except Exception:
+        return []
+
+
+def _extract_sc_slug(item: Dict[str, Any]) -> str:
+    perm = item.get("permalink_url", "")
+    m = re.search(r"soundcloud\.com/([^/?#]+/[^/?#]+)", perm, re.I)
+    if m:
+        return m.group(1)
+    user = (item.get("user") or {}).get("permalink", "")
+    track = item.get("permalink", "")
+    return f"{user}/{track}" if user and track else ""
+
+
+def _download_from_soundcloak(title: str, artist: str, target_dur: int, save_as_id: str, errors: List[str]) -> Optional[str]:
+    if not SOUNDCLOAK_URL or not title:
+        return None
+    clean_title = re.sub(r"【.*?】|\[.*?\]|\(.*?\)", " ", title).strip()
+    clean_artist = artist.split(",")[0].strip() if artist and artist != "Unknown Artist" else ""
+    queries = [f"{clean_title} {clean_artist}".strip(), clean_title]
+
+    slug = ""
+    try:
+        with httpx.Client(timeout=45.0) as client:
+            for q in queries:
+                if not q:
+                    continue
+                r = client.get(f"{SOUNDCLOAK_URL}/_/api/v2/search/tracks", params={"q": q, "limit": 10})
+                if r.status_code != 200:
+                    errors.append(f"[sc-search] HTTP {r.status_code}")
+                    continue
+                col = r.json().get("collection") or []
+                if not col:
+                    continue
+
+                # 曲名と再生時間が一番近いトラックを選ぶ
+                best_item = None
+                best_score = -999
+                title_words = [w.lower() for w in re.split(r"\s+", clean_title) if len(w) >= 2]
+                for item in col:
+                    s = _extract_sc_slug(item)
+                    if not s:
+                        continue
+                    score = 0
+                    it_title = (item.get("title") or "").lower()
+                    for w in title_words:
+                        if w in it_title:
+                            score += 20
+                    it_dur = round((item.get("duration") or 0) / 1000)
+                    if target_dur > 0 and it_dur > 0:
+                        diff = abs(it_dur - target_dur)
+                        if diff <= 10:
+                            score += 40
+                        elif diff <= 30:
+                            score += 15
+                        else:
+                            score -= 25
+                    if score > best_score:
+                        best_score = score
+                        best_item = item
+
+                if best_item and best_score >= 0:
+                    slug = _extract_sc_slug(best_item)
+                    break
+    except Exception as e:
+        errors.append(f"[sc-search-err] {e}")
+        return None
+
+    if not slug:
+        errors.append("[sc] 一致する曲なし")
+        return None
+
+    final_path = f"{CACHE_DIR}/{save_as_id}.m4a"
+    part_m4a = f"{CACHE_DIR}/{save_as_id}.sc.m4a"
+
+    for endpoint in (f"{SOUNDCLOAK_URL}/_/api/hls/{slug}", f"{SOUNDCLOAK_URL}/_/api/restream/{slug}"):
+        try:
+            if os.path.exists(part_m4a):
+                os.remove(part_m4a)
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", endpoint,
+                "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                part_m4a,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if proc.returncode == 0 and os.path.exists(part_m4a) and os.path.getsize(part_m4a) > 4096:
+                os.replace(part_m4a, final_path)
+                cleanup_cache()
+                return final_path
+            errors.append(f"[sc-ffmpeg] rc={proc.returncode} {proc.stderr[:120]}")
+        except Exception as e:
+            errors.append(f"[sc-ffmpeg-err] {e}")
     return None
 
 
 def download_audio_sync(video_id: str) -> str:
     final_path = f"{CACHE_DIR}/{video_id}.m4a"
-    if os.path.exists(final_path) and os.path.getsize(final_path) > 1024:
+    if os.path.exists(final_path) and os.path.getsize(final_path) > 4096:
         os.utime(final_path, None)
         return final_path
 
     errors: List[str] = []
 
-    # 1. まずは指定された video_id を直接取得
+    # 1. 指定された YouTube ID で直接取得
     res = _try_all_clients(video_id, video_id, errors)
     if res:
         return res
 
-    # 2. DRM や フォーマット制限でダメなら、同曲の通常動画版 (MV/公式動画) を自動検索して試行
+    # メタ情報取得（フォールバック検索用）
+    title, artist, dur_target = "", "", 0
     try:
-        watch = ytm.get_watch_playlist(videoId=video_id, limit=5)
+        watch = ytm.get_watch_playlist(videoId=video_id, limit=3)
         tracks = watch.get("tracks") or []
         cur = next((t for t in tracks if t.get("videoId") == video_id), tracks[0] if tracks else None)
         if cur:
             title = cur.get("title", "")
             artist = ", ".join(a.get("name", "") for a in (cur.get("artists") or []) if a.get("name"))
             dur_target = parse_duration_sec(cur.get("length"), None)
-            if title:
-                vids = ytm.search(f"{title} {artist}".strip(), filter="videos", limit=5)
-                for v in vids:
-                    alt_id = v.get("videoId")
-                    if not alt_id or alt_id == video_id:
-                        continue
-                    v_dur = parse_duration_sec(v.get("duration"), v.get("duration_seconds"))
-                    if dur_target > 0 and v_dur > 0 and abs(v_dur - dur_target) > 45:
-                        continue
-                    res_alt = _try_all_clients(alt_id, video_id, errors)
-                    if res_alt:
-                        return res_alt
-                    break
-    except Exception as e:
-        errors.append(f"[alt-search] {e}")
+    except Exception:
+        pass
 
-    raise RuntimeError(" | ".join(errors[-4:]))
+    # 2. 通常の YouTube 検索 (MV・非DRM動画版)
+    if title:
+        for alt_id in _search_normal_youtube(f"{title} {artist}".strip(), video_id, dur_target):
+            res_alt = _try_all_clients(alt_id, video_id, errors)
+            if res_alt:
+                return res_alt
+
+    # 3. 最終保証：Soundcloak (Render) から同名曲を自動取得して変換配信
+    if title:
+        res_sc = _download_from_soundcloak(title, artist, dur_target, video_id, errors)
+        if res_sc:
+            return res_sc
+
+    raise RuntimeError(" | ".join(errors[-5:]))
 
 
 async def ensure_audio_cached(video_id: str) -> str:
     final_path = f"{CACHE_DIR}/{video_id}.m4a"
-    if os.path.exists(final_path) and os.path.getsize(final_path) > 1024:
+    if os.path.exists(final_path) and os.path.getsize(final_path) > 4096:
         os.utime(final_path, None)
         return final_path
 
@@ -192,10 +313,9 @@ def health():
 async def debug_stream(video_id: str):
     pot_ok = False
     try:
-        import httpx
         async with httpx.AsyncClient(timeout=2.0) as c:
-            await c.get("http://127.0.0.1:4416/ping")
-            pot_ok = True
+            r = await c.get("http://127.0.0.1:4416/ping")
+            pot_ok = r.status_code < 500
     except Exception:
         pass
 
@@ -407,4 +527,4 @@ async def stream_audio(video_id: str):
         path=file_path,
         media_type="audio/mp4",
         headers={"Access-Control-Allow-Origin": "*"},
-    )
+        )
