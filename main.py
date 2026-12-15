@@ -1,14 +1,13 @@
 import os
 import re
 import glob
-import time
+import subprocess
 import asyncio
 from typing import Optional, Dict, Any, List
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from ytmusicapi import YTMusic
-import yt_dlp
 
 app = FastAPI(title="Metrolist YTM Backend")
 app.add_middleware(
@@ -25,7 +24,6 @@ CACHE_DIR = "/tmp/ytm_cache"
 MAX_CACHE_FILES = 15
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-# 同時リクエストの重複ダウンロード防止
 IN_FLIGHT: Dict[str, asyncio.Task] = {}
 
 
@@ -67,70 +65,105 @@ def cleanup_cache():
             pass
 
 
-def _download_m4a_with_clients(video_id: str, clients: List[str]) -> str:
-    final_path = f"{CACHE_DIR}/{video_id}.m4a"
-    part_prefix = f"{CACHE_DIR}/{video_id}.part"
+def _run_ytdlp_cli(source_video_id: str, save_as_id: str, clients: List[str], fmt: str) -> str:
+    final_path = f"{CACHE_DIR}/{save_as_id}.m4a"
+    part_prefix = f"{CACHE_DIR}/{save_as_id}.part"
 
-    # 古い一時ファイルを掃除
     for f in glob.glob(f"{part_prefix}*"):
         try:
             os.remove(f)
         except OSError:
             pass
 
-    ydl_opts: Dict[str, Any] = {
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
-        "outtmpl": f"{part_prefix}.%(ext)s",
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "js_runtimes": {"node": {}},
-        "remote_components": ["ejs:github"],
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "m4a",
-                "preferredquality": "192",
-            }
-        ],
-        "extractor_args": {
-            "youtube": {"player_client": clients},
-            "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
-        },
-    }
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--js-runtimes", "node",
+        "--remote-components", "ejs:github",
+        "--extractor-args", f"youtube:player_client={','.join(clients)}",
+        "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
+        "-f", fmt,
+        "-x", "--audio-format", "m4a", "--audio-quality", "192K",
+        "-o", f"{part_prefix}.%(ext)s",
+    ]
+
     if os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0:
-        ydl_opts["cookiefile"] = COOKIE_PATH
+        cmd.extend(["--cookies", COOKIE_PATH])
 
     proxy_url = os.environ.get("YT_PROXY", "").strip()
     if proxy_url:
-        ydl_opts["proxy"] = proxy_url
+        cmd.extend(["--proxy", proxy_url])
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([f"https://www.youtube.com/watch?v={video_id}"])
+    cmd.append(f"https://www.youtube.com/watch?v={source_video_id}")
 
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     downloaded_m4a = f"{part_prefix}.m4a"
-    if not os.path.exists(downloaded_m4a) or os.path.getsize(downloaded_m4a) < 1024:
-        raise RuntimeError("音声ファイルの生成に失敗しました")
+
+    if proc.returncode != 0 or not os.path.exists(downloaded_m4a) or os.path.getsize(downloaded_m4a) < 1024:
+        err_msg = (proc.stderr or proc.stdout or "unknown error").strip().splitlines()
+        tail = " / ".join(err_msg[-2:]) if err_msg else "failed"
+        raise RuntimeError(tail[:200])
 
     os.replace(downloaded_m4a, final_path)
     cleanup_cache()
     return final_path
 
 
+def _try_all_clients(source_video_id: str, save_as_id: str, errors: List[str]) -> Optional[str]:
+    attempts = [
+        (["android_vr"], "18/bestaudio[ext=m4a]/bestaudio/best"),
+        (["mweb", "web"], "bestaudio[ext=m4a]/bestaudio/18/best"),
+        (["tv"], "18/bestaudio/best"),
+        (["ios"], "bestaudio/18/best"),
+    ]
+    for clients, fmt in attempts:
+        try:
+            return _run_ytdlp_cli(source_video_id, save_as_id, clients, fmt)
+        except Exception as e:
+            errors.append(f"[{source_video_id}:{','.join(clients)}] {e}")
+    return None
+
+
 def download_audio_sync(video_id: str) -> str:
     final_path = f"{CACHE_DIR}/{video_id}.m4a"
     if os.path.exists(final_path) and os.path.getsize(final_path) > 1024:
-        # アクセス時刻を更新してキャッシュから消えにくくする
         os.utime(final_path, None)
         return final_path
 
-    errors = []
-    for clients in (["android_vr"], ["mweb", "web"], ["tv"], ["ios"]):
-        try:
-            return _download_m4a_with_clients(video_id, clients)
-        except Exception as e:
-            errors.append(f"[{','.join(clients)}] {str(e)[:160]}")
-    raise RuntimeError(" | ".join(errors))
+    errors: List[str] = []
+
+    # 1. まずは指定された video_id を直接取得
+    res = _try_all_clients(video_id, video_id, errors)
+    if res:
+        return res
+
+    # 2. DRM や フォーマット制限でダメなら、同曲の通常動画版 (MV/公式動画) を自動検索して試行
+    try:
+        watch = ytm.get_watch_playlist(videoId=video_id, limit=5)
+        tracks = watch.get("tracks") or []
+        cur = next((t for t in tracks if t.get("videoId") == video_id), tracks[0] if tracks else None)
+        if cur:
+            title = cur.get("title", "")
+            artist = ", ".join(a.get("name", "") for a in (cur.get("artists") or []) if a.get("name"))
+            dur_target = parse_duration_sec(cur.get("length"), None)
+            if title:
+                vids = ytm.search(f"{title} {artist}".strip(), filter="videos", limit=5)
+                for v in vids:
+                    alt_id = v.get("videoId")
+                    if not alt_id or alt_id == video_id:
+                        continue
+                    v_dur = parse_duration_sec(v.get("duration"), v.get("duration_seconds"))
+                    if dur_target > 0 and v_dur > 0 and abs(v_dur - dur_target) > 45:
+                        continue
+                    res_alt = _try_all_clients(alt_id, video_id, errors)
+                    if res_alt:
+                        return res_alt
+                    break
+    except Exception as e:
+        errors.append(f"[alt-search] {e}")
+
+    raise RuntimeError(" | ".join(errors[-4:]))
 
 
 async def ensure_audio_cached(video_id: str) -> str:
@@ -157,15 +190,30 @@ def health():
 
 @app.get("/api/debug/{video_id}")
 async def debug_stream(video_id: str):
+    pot_ok = False
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=2.0) as c:
+            await c.get("http://127.0.0.1:4416/ping")
+            pot_ok = True
+    except Exception:
+        pass
+
     try:
         path = await ensure_audio_cached(video_id)
         return {
             "ok": True,
+            "pot_server": pot_ok,
             "file_size_bytes": os.path.getsize(path),
             "has_cookies": os.path.exists(COOKIE_PATH),
         }
     except Exception as e:
-        return {"ok": False, "has_cookies": os.path.exists(COOKIE_PATH), "error": str(e)}
+        return {
+            "ok": False,
+            "pot_server": pot_ok,
+            "has_cookies": os.path.exists(COOKIE_PATH),
+            "error": str(e),
+        }
 
 
 @app.get("/api/search")
@@ -300,7 +348,6 @@ def get_album(id: str):
 
 @app.get("/api/track")
 async def get_track(id: str):
-    # 曲情報取得と同時に、裏で音声のキャッシュ準備をスタートさせる
     if id not in IN_FLIGHT and not os.path.exists(f"{CACHE_DIR}/{id}.m4a"):
         asyncio.create_task(ensure_audio_cached(id))
 
@@ -360,4 +407,4 @@ async def stream_audio(video_id: str):
         path=file_path,
         media_type="audio/mp4",
         headers={"Access-Control-Allow-Origin": "*"},
-)
+    )
