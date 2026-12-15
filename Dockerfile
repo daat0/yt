@@ -1,3 +1,5 @@
+FROM brainicism/bgutil-ytdlp-pot-provider:latest AS bgutil
+
 FROM python:3.11-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -8,10 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-RUN git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
-    && cd /opt/bgutil/server \
-    && npm install \
-    && npx tsc
+COPY --from=bgutil /app /opt/bgutil
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
