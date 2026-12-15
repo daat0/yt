@@ -2,7 +2,7 @@ import os
 import re
 import time
 import asyncio
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,7 +20,6 @@ app.add_middleware(
 
 ytm = YTMusic(language="ja")
 
-# 抽出した音声URLの短時間キャッシュ { video_id: { "url": ..., "mime": ..., "headers": ..., "exp": ... } }
 STREAM_CACHE: Dict[str, Dict[str, Any]] = {}
 COOKIE_PATH = "/tmp/cookies.txt"
 
@@ -29,7 +28,6 @@ def upgrade_art_url(thumbnails) -> str:
     if not thumbnails:
         return ""
     url = thumbnails[-1].get("url", "")
-    # YouTube Music のサムネを高画質正方形 (544x544) に変換
     return re.sub(r"=w\d+-h\d+.*$", "=w544-h544-l90-rj", url)
 
 
@@ -54,15 +52,18 @@ def format_lrc_time(ms: int) -> str:
     return f"[{m:02d}:{s:02d}.{cs:02d}]"
 
 
-def extract_audio_sync(video_id: str) -> Dict[str, Any]:
-    ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
+def _run_ydl_with_clients(video_id: str, clients: List[str]) -> Dict[str, Any]:
+    ydl_opts: Dict[str, Any] = {
+        # 非HLS(HTTP直接)のm4aを最優先、なければ非HLS音声、最後にフォールバック
+        "format": "bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http]/bestaudio/best",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
         "extractor_args": {
             "youtube": {
-                "player_client": ["mweb", "web"],
+                "player_client": clients,
             },
             "youtubepot-bgutilhttp": {
                 "base_url": ["http://127.0.0.1:4416"],
@@ -80,17 +81,35 @@ def extract_audio_sync(video_id: str) -> Dict[str, Any]:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
         stream_url = info.get("url")
         if not stream_url:
-            raise RuntimeError("音声URLを抽出できませんでした")
+            raise RuntimeError("No stream URL in extracted info")
+
         ext = info.get("ext", "m4a")
+        proto = info.get("protocol", "")
+        if "m3u8" in proto or ".m3u8" in stream_url:
+            raise RuntimeError(f"Unsupported HLS protocol selected ({proto})")
+
         mime = "audio/mp4" if ext in ("m4a", "mp4") else ("audio/webm" if ext == "webm" else "audio/mpeg")
         return {
             "url": stream_url,
             "mime": mime,
+            "ext": ext,
+            "protocol": proto,
+            "client": ",".join(clients),
             "headers": info.get("http_headers") or {},
             "title": info.get("title", ""),
             "durationSec": int(info.get("duration") or 0),
             "exp": time.time() + 1800,
         }
+
+
+def extract_audio_sync(video_id: str) -> Dict[str, Any]:
+    errors = []
+    for clients in (["mweb", "web"], ["android_vr"], ["tv"], ["ios"]):
+        try:
+            return _run_ydl_with_clients(video_id, clients)
+        except Exception as e:
+            errors.append(f"[{','.join(clients)}] {str(e)[:140]}")
+    raise RuntimeError(" | ".join(errors))
 
 
 async def get_stream_info(video_id: str, force_refresh: bool = False) -> Dict[str, Any]:
@@ -105,6 +124,36 @@ async def get_stream_info(video_id: str, force_refresh: bool = False) -> Dict[st
 @app.get("/health")
 def health():
     return {"status": "ok", "has_cookies": os.path.exists(COOKIE_PATH)}
+
+
+@app.get("/api/debug/{video_id}")
+async def debug_stream(video_id: str):
+    pot_ok = False
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as c:
+            r = await c.get("http://127.0.0.1:4416/ping")
+            pot_ok = r.status_code < 500
+    except Exception:
+        pass
+
+    try:
+        info = await get_stream_info(video_id, force_refresh=True)
+        return {
+            "ok": True,
+            "pot_server": pot_ok,
+            "has_cookies": os.path.exists(COOKIE_PATH),
+            "client": info["client"],
+            "ext": info["ext"],
+            "mime": info["mime"],
+            "protocol": info["protocol"],
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "pot_server": pot_ok,
+            "has_cookies": os.path.exists(COOKIE_PATH),
+            "error": str(e),
+        }
 
 
 @app.get("/api/search")
@@ -122,15 +171,119 @@ def search_songs(q: str, limit: int = 20):
         if not vid or vid in seen:
             continue
         seen.add(vid)
-        artists = ", ".join(a.get("name", "") for a in (r.get("artists") or []) if a.get("name")) or "Unknown Artist"
+        raw_artists = r.get("artists") or []
+        artists = ", ".join(a.get("name", "") for a in raw_artists if a.get("name")) or "Unknown Artist"
+        artist_id = next((a.get("id") for a in raw_artists if a.get("id")), "")
         items.append({
             "trackPath": vid,
             "title": r.get("title", "Unknown Title"),
             "artist": artists,
+            "artistId": artist_id,
             "durationSec": parse_duration_sec(r.get("duration"), r.get("duration_seconds")),
             "artworkUrl": upgrade_art_url(r.get("thumbnails")),
         })
     return items[:limit]
+
+
+@app.get("/api/search_artists")
+def search_artists(q: str, limit: int = 6):
+    if not q.strip():
+        return []
+    results = ytm.search(q.strip(), filter="artists", limit=limit)
+    out = []
+    for r in results:
+        bid = r.get("browseId")
+        if not bid:
+            continue
+        out.append({
+            "artistId": bid,
+            "name": r.get("artist") or "Unknown",
+            "artworkUrl": upgrade_art_url(r.get("thumbnails")),
+        })
+    return out
+
+
+@app.get("/api/artist")
+def get_artist(id: str):
+    data = ytm.get_artist(id)
+    songs_sec = data.get("songs") or {}
+    raw_songs = songs_sec.get("results") or []
+
+    songs = []
+    for s in raw_songs:
+        vid = s.get("videoId")
+        if not vid:
+            continue
+        raw_artists = s.get("artists") or []
+        artists = ", ".join(a.get("name", "") for a in raw_artists if a.get("name")) or data.get("name", "")
+        songs.append({
+            "trackPath": vid,
+            "title": s.get("title", ""),
+            "artist": artists,
+            "artistId": id,
+            "durationSec": parse_duration_sec(s.get("duration"), None),
+            "artworkUrl": upgrade_art_url(s.get("thumbnails")),
+        })
+
+    def map_releases(sec_key: str):
+        sec = data.get(sec_key) or {}
+        out = []
+        for a in (sec.get("results") or []):
+            if not a.get("browseId"):
+                continue
+            out.append({
+                "albumId": a.get("browseId"),
+                "title": a.get("title", ""),
+                "year": str(a.get("year") or ""),
+                "artworkUrl": upgrade_art_url(a.get("thumbnails")),
+            })
+        return out
+
+    return {
+        "artistId": id,
+        "name": data.get("name", "Unknown Artist"),
+        "subscribers": data.get("subscribers") or "",
+        "description": data.get("description") or "",
+        "artworkUrl": upgrade_art_url(data.get("thumbnails")),
+        "songs": songs,
+        "albums": map_releases("albums"),
+        "singles": map_releases("singles"),
+    }
+
+
+@app.get("/api/album")
+def get_album(id: str):
+    data = ytm.get_album(id)
+    art = upgrade_art_url(data.get("thumbnails"))
+    raw_artists = data.get("artists") or []
+    album_artist = ", ".join(a.get("name", "") for a in raw_artists if a.get("name")) or "Unknown Artist"
+    album_artist_id = next((a.get("id") for a in raw_artists if a.get("id")), "")
+
+    tracks = []
+    for t in (data.get("tracks") or []):
+        vid = t.get("videoId")
+        if not vid:
+            continue
+        t_artists = t.get("artists") or raw_artists
+        artists_str = ", ".join(a.get("name", "") for a in t_artists if a.get("name")) or album_artist
+        tracks.append({
+            "trackPath": vid,
+            "title": t.get("title", ""),
+            "artist": artists_str,
+            "artistId": album_artist_id,
+            "durationSec": parse_duration_sec(t.get("duration"), t.get("duration_seconds")),
+            "artworkUrl": art,
+        })
+
+    return {
+        "albumId": id,
+        "title": data.get("title", ""),
+        "artist": album_artist,
+        "artistId": album_artist_id,
+        "year": str(data.get("year") or ""),
+        "artworkUrl": art,
+        "tracks": tracks,
+    }
 
 
 @app.get("/api/track")
@@ -139,11 +292,12 @@ def get_track(id: str):
     tracks = watch.get("tracks") or []
     current = next((t for t in tracks if t.get("videoId") == id), tracks[0] if tracks else {})
 
-    artists = ", ".join(a.get("name", "") for a in (current.get("artists") or []) if a.get("name")) or "Unknown Artist"
+    raw_artists = current.get("artists") or []
+    artists = ", ".join(a.get("name", "") for a in raw_artists if a.get("name")) or "Unknown Artist"
+    artist_id = next((a.get("id") for a in raw_artists if a.get("id")), "")
     artwork = upgrade_art_url(current.get("thumbnail"))
     dur_sec = parse_duration_sec(current.get("length"), None)
 
-    # YouTube Music 公式の歌詞を取得
     synced_lyrics = ""
     plain_lyrics = ""
     lyrics_source = ""
@@ -170,6 +324,7 @@ def get_track(id: str):
         "trackPath": id,
         "title": current.get("title") or "Unknown Title",
         "artist": artists,
+        "artistId": artist_id,
         "durationSec": dur_sec,
         "artworkUrl": artwork,
         "syncedLyrics": synced_lyrics,
@@ -193,7 +348,6 @@ async def stream_audio(video_id: str, request: Request):
     client = httpx.AsyncClient(follow_redirects=True, timeout=30.0)
     upstream = await client.send(client.build_request("GET", info["url"], headers=req_headers), stream=True)
 
-    # 期限切れ等で403なら1回だけ再抽出してリトライ
     if upstream.status_code in (403, 410):
         await upstream.aclose()
         info = await get_stream_info(video_id, force_refresh=True)
@@ -224,4 +378,4 @@ async def stream_audio(video_id: str, request: Request):
             await upstream.aclose()
             await client.aclose()
 
-    return StreamingResponse(upstream.aiter_bytes(65536) if False else iter_chunks(), status_code=upstream.status_code, headers=resp_headers)
+    return StreamingResponse(iter_chunks(), status_code=upstream.status_code, headers=resp_headers)
