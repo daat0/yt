@@ -1,54 +1,58 @@
+# -*- coding: utf-8 -*-
+import asyncio
+import functools
 import os
 import re
-import glob
-import json
-import subprocess
-import asyncio
-from urllib.parse import quote
-from typing import Optional, Dict, Any, List
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
-from fastapi.middleware.cors import CORSMiddleware
+import threading
+import time
+from typing import Optional, List, Dict, Any
+
 import httpx
+import uvicorn
+import yt_dlp
+from fastapi import FastAPI, Query, Request, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, JSONResponse, Response
 from ytmusicapi import YTMusic
 
-app = FastAPI(title="Metrolist YTM + Soundcloak Hybrid Backend")
+YTM = YTMusic(language="ja", location="JP")
+app = FastAPI(title="Metrolist Ultra Backend", version="3.1")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
 )
-
-ytm = YTMusic(language="ja")
-
+CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0), follow_redirects=True)
 COOKIE_PATH = "/tmp/cookies.txt"
-CACHE_DIR = "/tmp/ytm_cache"
-MAX_CACHE_FILES = 15
-SOUNDCLOAK_URL = os.environ.get("SOUNDCLOAK_URL", "https://soundcloak-e584.onrender.com").rstrip("/")
-os.makedirs(CACHE_DIR, exist_ok=True)
-
-IN_FLIGHT: Dict[str, asyncio.Task] = {}
 
 
-def upgrade_art_url(thumbnails) -> str:
-    if not thumbnails:
-        return ""
-    url = thumbnails[-1].get("url", "")
-    return re.sub(r"=w\d+-h\d+.*$", "=w544-h544-l90-rj", url)
+def run_sync(fn, *args, **kwargs):
+    return asyncio.to_thread(fn, *args, **kwargs)
 
 
-def parse_duration_sec(dur_str: Optional[str], dur_sec: Optional[int]) -> int:
-    if dur_sec:
-        return int(dur_sec)
-    if not dur_str:
+def parse_duration(s) -> int:
+    if not s:
         return 0
-    parts = [int(p) for p in dur_str.split(":") if p.isdigit()]
-    if len(parts) == 2:
-        return parts[0] * 60 + parts[1]
-    if len(parts) == 3:
-        return parts[0] * 3600 + parts[1] * 60 + parts[2]
-    return 0
+    if isinstance(s, (int, float)):
+        return int(s)
+    parts = str(s).split(":")
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        return int(float(parts[0]))
+    except Exception:
+        return 0
+
+
+def art_of(thumbs) -> str:
+    if not thumbs:
+        return ""
+    url = thumbs[-1].get("url", "")
+    return re.sub(r"=w\d+-h\d+.*$", "=w544-h544-l90-rj", url)
 
 
 def format_lrc_time(ms: int) -> str:
@@ -59,472 +63,478 @@ def format_lrc_time(ms: int) -> str:
     return f"[{m:02d}:{s:02d}.{cs:02d}]"
 
 
-def cleanup_cache():
-    files = sorted(glob.glob(f"{CACHE_DIR}/*.m4a"), key=os.path.getmtime)
-    while len(files) > MAX_CACHE_FILES:
-        old = files.pop(0)
-        try:
-            os.remove(old)
-        except OSError:
-            pass
+def map_song(s: dict) -> dict:
+    if not s:
+        return {}
+    artists = s.get("artists") or []
+    if not artists and s.get("author"):
+        if isinstance(s["author"], dict):
+            artists = [{"name": s["author"].get("name", ""), "id": s["author"].get("id", "")}]
+        else:
+            artists = [{"name": str(s["author"]), "id": ""}]
+    album = s.get("album") or {}
+    return {
+        "trackPath": s.get("videoId") or s.get("id") or "",
+        "title": s.get("title", ""),
+        "artist": ", ".join(a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")),
+        "artistId": (artists[0].get("id") if artists and isinstance(artists[0], dict) else "") or "",
+        "artworkUrl": art_of(s.get("thumbnails") or s.get("thumbnail")),
+        "durationSec": parse_duration(s.get("duration") or s.get("length") or s.get("duration_seconds")),
+        "albumId": album.get("id") or "",
+        "albumName": album.get("name") or "",
+        "isExplicit": bool(s.get("isExplicit")),
+    }
 
 
-def _run_ytdlp_cli(source_video_id: str, save_as_id: str, clients: Optional[List[str]], fmt: str) -> str:
-    final_path = f"{CACHE_DIR}/{save_as_id}.m4a"
-    part_prefix = f"{CACHE_DIR}/{save_as_id}.part"
-
-    for f in glob.glob(f"{part_prefix}*"):
-        try:
-            os.remove(f)
-        except OSError:
-            pass
-
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "--js-runtimes", "node",
-        "--remote-components", "ejs:github",
-        "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
-        "-f", fmt,
-        "-x", "--audio-format", "m4a", "--audio-quality", "192K",
-        "-o", f"{part_prefix}.%(ext)s",
-    ]
-    if clients:
-        cmd.extend(["--extractor-args", f"youtube:player_client={','.join(clients)}"])
-
-    if os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0:
-        cmd.extend(["--cookies", COOKIE_PATH])
-
-    proxy_url = os.environ.get("YT_PROXY", "").strip()
-    if proxy_url:
-        cmd.extend(["--proxy", proxy_url])
-
-    cmd.append(f"https://www.youtube.com/watch?v={source_video_id}")
-
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    downloaded_m4a = f"{part_prefix}.m4a"
-
-    if proc.returncode != 0 or not os.path.exists(downloaded_m4a) or os.path.getsize(downloaded_m4a) < 1024:
-        err_msg = (proc.stderr or proc.stdout or "unknown error").strip().splitlines()
-        tail = " / ".join(err_msg[-2:]) if err_msg else "failed"
-        raise RuntimeError(tail[:200])
-
-    os.replace(downloaded_m4a, final_path)
-    cleanup_cache()
-    return final_path
+def map_artist(a: dict) -> dict:
+    return {
+        "artistId": a.get("browseId") or a.get("id") or "",
+        "name": a.get("name") or a.get("artist") or a.get("title") or "",
+        "artworkUrl": art_of(a.get("thumbnails")),
+        "subscribers": a.get("subscribers") or "",
+    }
 
 
-def _try_all_clients(source_video_id: str, save_as_id: str, errors: List[str]) -> Optional[str]:
-    attempts = [
-        (None, "18/bestaudio[ext=m4a]/bestaudio/best"),
-        (["mweb", "web"], "bestaudio[ext=m4a]/bestaudio/18/best"),
-        (["android_vr"], "18/bestaudio/best"),
-        (["tv"], "18/bestaudio/best"),
-    ]
-    for clients, fmt in attempts:
-        try:
-            return _run_ytdlp_cli(source_video_id, save_as_id, clients, fmt)
-        except Exception as e:
-            label = ",".join(clients) if clients else "auto"
-            errors.append(f"[{source_video_id}:{label}] {e}")
-    return None
+def err(msg: str, code: int = 200):
+    return JSONResponse({"error": msg}, status_code=code)
 
 
-def _search_normal_youtube(query: str, original_id: str, target_dur: int) -> List[str]:
-    cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", f"ytsearch5:{query}"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-    if proc.returncode != 0 or not proc.stdout:
-        return []
-    try:
-        data = json.loads(proc.stdout)
-        entries = data.get("entries") or []
-        out = []
-        for e in entries:
-            vid = e.get("id")
-            dur = int(e.get("duration") or 0)
-            if not vid or vid == original_id:
-                continue
-            if target_dur > 0 and dur > 0 and abs(dur - target_dur) > 60:
-                continue
-            out.append(vid)
-        return out[:2]
-    except Exception:
-        return []
+class TTLCache:
+    def __init__(self):
+        self._d: Dict[str, tuple] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            v = self._d.get(key)
+            if not v:
+                return None
+            val, exp = v
+            if time.time() > exp:
+                del self._d[key]
+                return None
+            return val
+
+    def set(self, key, val, ttl=300):
+        with self._lock:
+            self._d[key] = (val, time.time() + ttl)
 
 
-def _extract_sc_slug(item: Dict[str, Any]) -> str:
-    perm = item.get("permalink_url", "")
-    m = re.search(r"soundcloud\.com/([^/?#]+/[^/?#]+)", perm, re.I)
-    if m:
-        return m.group(1)
-    user = (item.get("user") or {}).get("permalink", "")
-    track = item.get("permalink", "")
-    return f"{user}/{track}" if user and track else ""
+CACHE = TTLCache()
 
 
-def _download_from_soundcloak(title: str, artist: str, target_dur: int, save_as_id: str, errors: List[str]) -> Optional[str]:
-    if not SOUNDCLOAK_URL or not title:
-        return None
-    clean_title = re.sub(r"【.*?】|\[.*?\]|\(.*?\)", " ", title).strip()
-    clean_artist = artist.split(",")[0].strip() if artist and artist != "Unknown Artist" else ""
-    queries = [f"{clean_title} {clean_artist}".strip(), clean_title]
-
-    slug = ""
-    try:
-        with httpx.Client(timeout=45.0) as client:
-            for q in queries:
-                if not q:
-                    continue
-                r = client.get(f"{SOUNDCLOAK_URL}/_/api/v2/search/tracks", params={"q": q, "limit": 10})
-                if r.status_code != 200:
-                    errors.append(f"[sc-search] HTTP {r.status_code}")
-                    continue
-                col = r.json().get("collection") or []
-                if not col:
-                    continue
-
-                # 曲名と再生時間が一番近いトラックを選ぶ
-                best_item = None
-                best_score = -999
-                title_words = [w.lower() for w in re.split(r"\s+", clean_title) if len(w) >= 2]
-                for item in col:
-                    s = _extract_sc_slug(item)
-                    if not s:
-                        continue
-                    score = 0
-                    it_title = (item.get("title") or "").lower()
-                    for w in title_words:
-                        if w in it_title:
-                            score += 20
-                    it_dur = round((item.get("duration") or 0) / 1000)
-                    if target_dur > 0 and it_dur > 0:
-                        diff = abs(it_dur - target_dur)
-                        if diff <= 10:
-                            score += 40
-                        elif diff <= 30:
-                            score += 15
-                        else:
-                            score -= 25
-                    if score > best_score:
-                        best_score = score
-                        best_item = item
-
-                if best_item and best_score >= 0:
-                    slug = _extract_sc_slug(best_item)
-                    break
-    except Exception as e:
-        errors.append(f"[sc-search-err] {e}")
-        return None
-
-    if not slug:
-        errors.append("[sc] 一致する曲なし")
-        return None
-
-    final_path = f"{CACHE_DIR}/{save_as_id}.m4a"
-    part_m4a = f"{CACHE_DIR}/{save_as_id}.sc.m4a"
-
-    for endpoint in (f"{SOUNDCLOAK_URL}/_/api/hls/{slug}", f"{SOUNDCLOAK_URL}/_/api/restream/{slug}"):
-        try:
-            if os.path.exists(part_m4a):
-                os.remove(part_m4a)
-            cmd = [
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-i", endpoint,
-                "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-                part_m4a,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            if proc.returncode == 0 and os.path.exists(part_m4a) and os.path.getsize(part_m4a) > 4096:
-                os.replace(part_m4a, final_path)
-                cleanup_cache()
-                return final_path
-            errors.append(f"[sc-ffmpeg] rc={proc.returncode} {proc.stderr[:120]}")
-        except Exception as e:
-            errors.append(f"[sc-ffmpeg-err] {e}")
-    return None
+async def cached(key, ttl, producer):
+    hit = CACHE.get(key)
+    if hit is not None:
+        return hit
+    val = await producer()
+    CACHE.set(key, val, ttl)
+    return val
 
 
-def download_audio_sync(video_id: str) -> str:
-    final_path = f"{CACHE_DIR}/{video_id}.m4a"
-    if os.path.exists(final_path) and os.path.getsize(final_path) > 4096:
-        os.utime(final_path, None)
-        return final_path
-
-    errors: List[str] = []
-
-    # 1. 指定された YouTube ID で直接取得
-    res = _try_all_clients(video_id, video_id, errors)
-    if res:
-        return res
-
-    # メタ情報取得（フォールバック検索用）
-    title, artist, dur_target = "", "", 0
-    try:
-        watch = ytm.get_watch_playlist(videoId=video_id, limit=3)
-        tracks = watch.get("tracks") or []
-        cur = next((t for t in tracks if t.get("videoId") == video_id), tracks[0] if tracks else None)
-        if cur:
-            title = cur.get("title", "")
-            artist = ", ".join(a.get("name", "") for a in (cur.get("artists") or []) if a.get("name"))
-            dur_target = parse_duration_sec(cur.get("length"), None)
-    except Exception:
-        pass
-
-    # 2. 通常の YouTube 検索 (MV・非DRM動画版)
-    if title:
-        for alt_id in _search_normal_youtube(f"{title} {artist}".strip(), video_id, dur_target):
-            res_alt = _try_all_clients(alt_id, video_id, errors)
-            if res_alt:
-                return res_alt
-
-    # 3. 最終保証：Soundcloak (Render) から同名曲を自動取得して変換配信
-    if title:
-        res_sc = _download_from_soundcloak(title, artist, dur_target, video_id, errors)
-        if res_sc:
-            return res_sc
-
-    raise RuntimeError(" | ".join(errors[-5:]))
-
-
-async def ensure_audio_cached(video_id: str) -> str:
-    final_path = f"{CACHE_DIR}/{video_id}.m4a"
-    if os.path.exists(final_path) and os.path.getsize(final_path) > 4096:
-        os.utime(final_path, None)
-        return final_path
-
-    if video_id in IN_FLIGHT:
-        return await IN_FLIGHT[video_id]
-
-    task = asyncio.create_task(asyncio.to_thread(download_audio_sync, video_id))
-    IN_FLIGHT[video_id] = task
-    try:
-        return await task
-    finally:
-        IN_FLIGHT.pop(video_id, None)
-
-
-@app.get("/health")
-def health():
-    return {"status": "ok", "has_cookies": os.path.exists(COOKIE_PATH)}
-
-
-@app.get("/api/debug/{video_id}")
-async def debug_stream(video_id: str):
-    pot_ok = False
-    try:
-        async with httpx.AsyncClient(timeout=2.0) as c:
-            r = await c.get("http://127.0.0.1:4416/ping")
-            pot_ok = r.status_code < 500
-    except Exception:
-        pass
-
-    try:
-        path = await ensure_audio_cached(video_id)
-        return {
-            "ok": True,
-            "pot_server": pot_ok,
-            "file_size_bytes": os.path.getsize(path),
-            "has_cookies": os.path.exists(COOKIE_PATH),
-        }
-    except Exception as e:
-        return {
-            "ok": False,
-            "pot_server": pot_ok,
-            "has_cookies": os.path.exists(COOKIE_PATH),
-            "error": str(e),
-        }
-
-
+# ==================================================================
+# 検索 / アーティスト / アルバム
+# ==================================================================
 @app.get("/api/search")
-def search_songs(q: str, limit: int = 20):
-    if not q.strip():
-        return []
-    results = ytm.search(q.strip(), filter="songs", limit=limit)
-    if len(results) < 5:
-        results += ytm.search(q.strip(), filter="videos", limit=10)
-
-    seen = set()
-    items = []
-    for r in results:
-        vid = r.get("videoId")
-        if not vid or vid in seen:
-            continue
-        seen.add(vid)
-        raw_artists = r.get("artists") or []
-        artists = ", ".join(a.get("name", "") for a in raw_artists if a.get("name")) or "Unknown Artist"
-        artist_id = next((a.get("id") for a in raw_artists if a.get("id")), "")
-        items.append({
-            "trackPath": vid,
-            "title": r.get("title", "Unknown Title"),
-            "artist": artists,
-            "artistId": artist_id,
-            "durationSec": parse_duration_sec(r.get("duration"), r.get("duration_seconds")),
-            "artworkUrl": upgrade_art_url(r.get("thumbnails")),
-        })
-    return items[:limit]
+async def api_search(q: str = Query(..., min_length=1), limit: int = 25):
+    try:
+        res = await run_sync(YTM.search, q, filter="songs", limit=min(limit, 40))
+        tracks = [map_song(s) for s in res if s and (s.get("videoId") or s.get("id"))]
+        return JSONResponse(tracks)
+    except Exception as e:
+        return err(f"search error: {e}")
 
 
 @app.get("/api/search_artists")
-def search_artists(q: str, limit: int = 6):
-    if not q.strip():
-        return []
-    results = ytm.search(q.strip(), filter="artists", limit=limit)
-    out = []
-    for r in results:
-        bid = r.get("browseId")
-        if not bid:
-            continue
-        out.append({
-            "artistId": bid,
-            "name": r.get("artist") or "Unknown",
-            "artworkUrl": upgrade_art_url(r.get("thumbnails")),
-        })
-    return out
+async def api_search_artists(q: str = Query(...), limit: int = 8):
+    try:
+        res = await run_sync(YTM.search, q, filter="artists", limit=min(limit, 15))
+        return JSONResponse([map_artist(a) for a in res if a and (a.get("browseId") or a.get("id"))])
+    except Exception as e:
+        return err(f"artist search error: {e}")
+
+
+@app.get("/api/search_all")
+async def api_search_all(q: str = Query(...), limit: int = 25):
+    async def safe_songs():
+        try:
+            res = await run_sync(YTM.search, q, filter="songs", limit=min(limit, 40))
+            return [map_song(s) for s in res if s and (s.get("videoId") or s.get("id"))]
+        except Exception:
+            return []
+
+    async def safe_artists():
+        try:
+            res = await run_sync(YTM.search, q, filter="artists", limit=10)
+            return [map_artist(a) for a in res if a and (a.get("browseId") or a.get("id"))]
+        except Exception:
+            return []
+
+    tracks, artists = await asyncio.gather(safe_songs(), safe_artists())
+    return JSONResponse({"tracks": tracks, "artists": artists})
 
 
 @app.get("/api/artist")
-def get_artist(id: str):
-    data = ytm.get_artist(id)
-    songs_sec = data.get("songs") or {}
-    raw_songs = songs_sec.get("results") or []
+async def api_artist(id: str = Query(...)):
+    try:
+        data = await cached(f"ar:{id}", 900, functools.partial(run_sync, YTM.get_artist, id))
+        songs = []
+        songs_sec = data.get("songs") or {}
+        raw_songs = songs_sec.get("results") or []
+        if not raw_songs and isinstance(songs_sec.get("contents"), dict):
+            raw_songs = [{"videoId": k, **v} for k, v in songs_sec["contents"].items() if isinstance(v, dict)]
+        for s in raw_songs:
+            m = map_song(s)
+            if m.get("trackPath"):
+                if not m["artistId"]:
+                    m["artistId"] = id
+                songs.append(m)
 
-    songs = []
-    for s in raw_songs:
-        vid = s.get("videoId")
-        if not vid:
-            continue
-        raw_artists = s.get("artists") or []
-        artists = ", ".join(a.get("name", "") for a in raw_artists if a.get("name")) or data.get("name", "")
-        songs.append({
-            "trackPath": vid,
-            "title": s.get("title", ""),
-            "artist": artists,
+        def releases(key):
+            out = []
+            sec = data.get(key) or {}
+            raw = sec.get("results") or []
+            if not raw and isinstance(sec.get("contents"), dict):
+                raw = [v for v in sec["contents"].values() if isinstance(v, dict)]
+            for v in raw:
+                if v.get("browseId"):
+                    out.append({
+                        "albumId": v.get("browseId", ""),
+                        "title": v.get("title", ""),
+                        "year": str(v.get("year", "")),
+                        "artworkUrl": art_of(v.get("thumbnails")),
+                    })
+            return out[:20]
+
+        related = []
+        rel_sec = data.get("related") or {}
+        for a in (rel_sec.get("results") or [])[:10]:
+            if a.get("browseId"):
+                related.append(map_artist(a))
+
+        return JSONResponse({
             "artistId": id,
-            "durationSec": parse_duration_sec(s.get("duration"), None),
-            "artworkUrl": upgrade_art_url(s.get("thumbnails")),
+            "name": data.get("name", ""),
+            "artworkUrl": art_of(data.get("thumbnails")),
+            "subscribers": data.get("subscribers", ""),
+            "songs": songs[:20],
+            "albums": releases("albums"),
+            "singles": releases("singles"),
+            "related": related,
+            "radioId": (data.get("radioId") or {}).get("playlistId", "") if isinstance(data.get("radioId"), dict) else (data.get("radioId") or ""),
         })
-
-    def map_releases(sec_key: str):
-        sec = data.get(sec_key) or {}
-        out = []
-        for a in (sec.get("results") or []):
-            if not a.get("browseId"):
-                continue
-            out.append({
-                "albumId": a.get("browseId"),
-                "title": a.get("title", ""),
-                "year": str(a.get("year") or ""),
-                "artworkUrl": upgrade_art_url(a.get("thumbnails")),
-            })
-        return out
-
-    return {
-        "artistId": id,
-        "name": data.get("name", "Unknown Artist"),
-        "subscribers": data.get("subscribers") or "",
-        "description": data.get("description") or "",
-        "artworkUrl": upgrade_art_url(data.get("thumbnails")),
-        "songs": songs,
-        "albums": map_releases("albums"),
-        "singles": map_releases("singles"),
-    }
+    except Exception as e:
+        return err(f"artist error: {e}")
 
 
 @app.get("/api/album")
-def get_album(id: str):
-    data = ytm.get_album(id)
-    art = upgrade_art_url(data.get("thumbnails"))
-    raw_artists = data.get("artists") or []
-    album_artist = ", ".join(a.get("name", "") for a in raw_artists if a.get("name")) or "Unknown Artist"
-    album_artist_id = next((a.get("id") for a in raw_artists if a.get("id")), "")
-
-    tracks = []
-    for t in (data.get("tracks") or []):
-        vid = t.get("videoId")
-        if not vid:
-            continue
-        t_artists = t.get("artists") or raw_artists
-        artists_str = ", ".join(a.get("name", "") for a in t_artists if a.get("name")) or album_artist
-        tracks.append({
-            "trackPath": vid,
-            "title": t.get("title", ""),
-            "artist": artists_str,
-            "artistId": album_artist_id,
-            "durationSec": parse_duration_sec(t.get("duration"), t.get("duration_seconds")),
-            "artworkUrl": art,
+async def api_album(id: str = Query(...)):
+    try:
+        data = await cached(f"al:{id}", 900, functools.partial(run_sync, YTM.get_album, id))
+        album_art = art_of(data.get("thumbnails"))
+        raw_artists = data.get("artists") or []
+        tracks = []
+        for t in data.get("tracks", []):
+            m = map_song(t)
+            m["artworkUrl"] = m["artworkUrl"] or album_art
+            if not m["artist"] and raw_artists:
+                m["artist"] = ", ".join(a.get("name", "") for a in raw_artists)
+            if not m["artistId"] and raw_artists:
+                m["artistId"] = raw_artists[0].get("id") or ""
+            tracks.append(m)
+        return JSONResponse({
+            "albumId": id,
+            "title": data.get("title", ""),
+            "artist": ", ".join(a.get("name", "") for a in raw_artists),
+            "artistId": (raw_artists[0].get("id") if raw_artists else "") or "",
+            "year": str(data.get("year", "")),
+            "artworkUrl": album_art,
+            "tracks": tracks,
         })
+    except Exception as e:
+        return err(f"album error: {e}")
 
-    return {
-        "albumId": id,
-        "title": data.get("title", ""),
-        "artist": album_artist,
-        "artistId": album_artist_id,
-        "year": str(data.get("year") or ""),
-        "artworkUrl": art,
-        "tracks": tracks,
-    }
+
+# ==================================================================
+# トラック解決 (並列プリフェッチ + 正しい公式歌詞パース)
+# ==================================================================
+async def _prefetch_stream(video_id: str):
+    try:
+        await get_stream_info(video_id)
+    except Exception:
+        pass
 
 
 @app.get("/api/track")
-async def get_track(id: str):
-    if id not in IN_FLIGHT and not os.path.exists(f"{CACHE_DIR}/{id}.m4a"):
-        asyncio.create_task(ensure_audio_cached(id))
+async def api_track(id: str = Query(...), request: Request = None):
+    if not id:
+        return err("missing id", 400)
+    asyncio.create_task(_prefetch_stream(id))
+    try:
+        meta = await cached(f"tr:{id}", 3600, lambda: _track_meta(id))
+        return JSONResponse(meta)
+    except Exception as e:
+        return err(f"track error: {e}")
 
-    watch = await asyncio.to_thread(ytm.get_watch_playlist, videoId=id, limit=15)
-    tracks = watch.get("tracks") or []
-    current = next((t for t in tracks if t.get("videoId") == id), tracks[0] if tracks else {})
 
-    raw_artists = current.get("artists") or []
-    artists = ", ".join(a.get("name", "") for a in raw_artists if a.get("name")) or "Unknown Artist"
-    artist_id = next((a.get("id") for a in raw_artists if a.get("id")), "")
-    artwork = upgrade_art_url(current.get("thumbnail"))
-    dur_sec = parse_duration_sec(current.get("length"), None)
+async def _track_meta(video_id: str) -> dict:
+    lyrics_id = None
+    related = []
+    current_mapped = {}
 
-    synced_lyrics = ""
-    plain_lyrics = ""
-    lyrics_source = ""
-    lyrics_id = watch.get("lyrics")
+    try:
+        wp = await run_sync(YTM.get_watch_playlist, video_id, limit=25)
+        lyrics_id = wp.get("lyrics")
+        for t in (wp.get("tracks") or [])[:26]:
+            if not t or not t.get("videoId"):
+                continue
+            if t["videoId"] == video_id and not current_mapped:
+                current_mapped = map_song(t)
+            elif t["videoId"] != video_id:
+                related.append(map_song(t))
+    except Exception:
+        pass
+
+    title = current_mapped.get("title", "")
+    artist = current_mapped.get("artist", "")
+    artist_id = current_mapped.get("artistId", "")
+    artwork = current_mapped.get("artworkUrl", "")
+    duration = current_mapped.get("durationSec", 0)
+
+    if not title or not duration:
+        try:
+            details = await run_sync(YTM.get_song, video_id)
+            sd = (details or {}).get("videoDetails") or {}
+            title = title or sd.get("title", "")
+            artist = artist or sd.get("author", "")
+            if not artwork and sd.get("thumbnail"):
+                artwork = art_of(sd["thumbnail"].get("thumbnails"))
+            duration = duration or int(sd.get("lengthSeconds", 0) or 0)
+        except Exception:
+            pass
+
+    synced, plain, source = "", "", ""
     if lyrics_id:
         try:
-            lrc_data = await asyncio.to_thread(ytm.get_lyrics, lyrics_id)
-            if lrc_data:
-                lyrics_source = lrc_data.get("source") or "YouTube Music"
-                if lrc_data.get("hasTimestamps") and isinstance(lrc_data.get("lyrics"), list):
+            lyr = await run_sync(YTM.get_lyrics, lyrics_id)
+            if lyr:
+                source = lyr.get("source") or "YouTube Music (公式)"
+                if lyr.get("hasTimestamps") and isinstance(lyr.get("lyrics"), list):
                     lines = []
-                    for line in lrc_data["lyrics"]:
+                    for line in lyr["lyrics"]:
                         txt = (line.text if hasattr(line, "text") else line.get("text", "")).strip()
                         start = line.start_time if hasattr(line, "start_time") else line.get("start_time", 0)
                         if txt:
                             lines.append(f"{format_lrc_time(int(start))} {txt}")
-                    synced_lyrics = "\n".join(lines)
-                elif isinstance(lrc_data.get("lyrics"), str):
-                    plain_lyrics = lrc_data["lyrics"]
+                    synced = "\n".join(lines)
+                elif isinstance(lyr.get("lyrics"), str):
+                    plain = lyr["lyrics"]
         except Exception:
             pass
 
     return {
-        "trackPath": id,
-        "title": current.get("title") or "Unknown Title",
-        "artist": artists,
+        "trackPath": video_id,
+        "title": title or "Unknown Title",
+        "artist": artist or "Unknown Artist",
         "artistId": artist_id,
-        "durationSec": dur_sec,
         "artworkUrl": artwork,
-        "syncedLyrics": synced_lyrics,
-        "plainLyrics": plain_lyrics,
-        "lyricsSource": lyrics_source,
+        "durationSec": duration,
+        "streamUrl": f"/api/stream/{video_id}",
+        "syncedLyrics": synced,
+        "plainLyrics": plain,
+        "lyricsSource": source,
+        "related": related[:20],
     }
 
 
-@app.api_route("/api/stream/{video_id}", methods=["GET", "HEAD"])
-async def stream_audio(video_id: str):
+# ==================================================================
+# 関連曲 / ラジオ / ホーム / チャート / ムード / プレイリスト
+# ==================================================================
+@app.get("/api/related")
+async def api_related(id: str = Query(...), limit: int = 20):
     try:
-        file_path = await ensure_audio_cached(video_id)
+        async def _load():
+            wp = await run_sync(YTM.get_watch_playlist, id, limit=min(limit + 5, 40))
+            return [map_song(t) for t in (wp.get("tracks") or []) if t and t.get("videoId") and t["videoId"] != id][:limit]
+        return JSONResponse(await cached(f"rel:{id}", 600, _load))
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"音声取得失敗: {e}")
+        return err(f"related error: {e}")
 
-    return FileResponse(
-        path=file_path,
-        media_type="audio/mp4",
-        headers={"Access-Control-Allow-Origin": "*"},
-        )
+
+@app.get("/api/radio")
+async def api_radio(id: str = Query(default=""), artist_id: str = Query(default=""),
+                    artist_name: str = Query(default=""), limit: int = 25):
+    try:
+        seeds: List[dict] = []
+        if id:
+            wp = await run_sync(YTM.get_watch_playlist, id, limit=30)
+            seeds = [map_song(t) for t in (wp.get("tracks") or []) if t and t.get("videoId")]
+        if not seeds and artist_id:
+            ar = await cached(f"ar:{artist_id}", 900, functools.partial(run_sync, YTM.get_artist, artist_id))
+            raw_s = (ar.get("songs") or {}).get("results") or []
+            seeds = [map_song(s) for s in raw_s if isinstance(s, dict)]
+        if not seeds and artist_name:
+            res = await run_sync(YTM.search, artist_name, filter="songs", limit=15)
+            seeds = [map_song(s) for s in res if s]
+        seen, out = set(), []
+        for t in seeds:
+            if t.get("trackPath") and t["trackPath"] not in seen and t["trackPath"] != id:
+                seen.add(t["trackPath"])
+                out.append(t)
+            if len(out) >= limit:
+                break
+        return JSONResponse(out)
+    except Exception as e:
+        return err(f"radio error: {e}")
+
+
+@app.get("/api/charts")
+async def api_charts():
+    async def _load():
+        songs, videos, artists = [], [], []
+        try:
+            ch = await run_sync(YTM.get_charts, country="JP")
+            if isinstance(ch, dict):
+                songs = [map_song(t) for t in (ch.get("songs", {}).get("items") or []) if t]
+                videos = [map_song(t) for t in (ch.get("videos", {}).get("items") or []) if t]
+                artists = [map_artist(a) for a in (ch.get("artists", {}).get("items") or []) if a]
+        except Exception:
+            pass
+        if not songs:
+            try:
+                res = await run_sync(YTM.search, "top hits japan", filter="songs", limit=20)
+                songs = [map_song(s) for s in res if s and s.get("videoId")]
+            except Exception:
+                pass
+        if not videos:
+            try:
+                res = await run_sync(YTM.search, "japan trending music", filter="songs", limit=20)
+                videos = [map_song(s) for s in res if s and s.get("videoId")]
+            except Exception:
+                pass
+        return {"songs": songs[:30], "videos": videos[:20], "artists": artists[:10]}
+
+    try:
+        return JSONResponse(await cached("charts:jp", 1800, _load))
+    except Exception as e:
+        return err(f"charts error: {e}")
+
+
+@app.get("/api/moods")
+async def api_moods():
+    async def _load():
+        cats = []
+        try:
+            res = await run_sync(YTM.get_mood_categories)
+            for cat_name, items in (res or {}).items():
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and item.get("params"):
+                            cats.append({"name": item.get("title", ""), "params": item["params"], "category": str(cat_name)})
+                elif isinstance(items, dict):
+                    for name, params in items.items():
+                        cats.append({"name": str(name), "params": params, "category": str(cat_name)})
+        except Exception:
+            pass
+        if not cats:
+            for label, q in [("Energize", "energetic"), ("Relax", "relax"), ("Feel good", "feel good"), ("Party", "party")]:
+                cats.append({"name": label, "query": q, "category": "Fallback"})
+        return cats[:15]
+
+    try:
+        return JSONResponse(await cached("moods", 3600, _load))
+    except Exception as e:
+        return err(f"moods error: {e}")
+
+
+@app.get("/api/mood_playlists")
+async def api_mood_playlists(params: str = Query(default=""), q: str = Query(default="")):
+    try:
+        out = []
+        if params:
+            try:
+                pls = await run_sync(YTM.get_mood_playlists, params)
+                for p in pls[:12]:
+                    out.append({
+                        "playlistId": p.get("playlistId") or p.get("browseId") or "",
+                        "title": p.get("title", ""),
+                        "artworkUrl": art_of(p.get("thumbnails")),
+                        "description": (p.get("description") or "")[:80],
+                    })
+            except Exception:
+                pass
+        if not out and q:
+            res = await run_sync(YTM.search, q + " music", filter="songs", limit=20)
+            out = [map_song(s) for s in res if s and s.get("videoId")]
+        return JSONResponse(out)
+    except Exception as e:
+        return err(f"mood playlists error: {e}")
+
+
+@app.get("/api/home_feed")
+async def api_home_feed():
+    async def _load():
+        sections = []
+        try:
+            feed = await run_sync(YTM.get_home, limit=8)
+            for sec in feed[:10]:
+                contents = []
+                for c in sec.get("contents", [])[:12]:
+                    if not isinstance(c, dict):
+                        continue
+                    if c.get("videoId"):
+                        contents.append({"type": "song", **map_song(c)})
+                    elif c.get("browseId") and str(c.get("browseId")).startswith("MPRE"):
+                        contents.append({"type": "album", "albumId": c["browseId"], "title": c.get("title", ""), "artworkUrl": art_of(c.get("thumbnails"))})
+                    elif c.get("playlistId"):
+                        contents.append({"type": "playlist", "playlistId": c["playlistId"], "title": c.get("title", ""), "artworkUrl": art_of(c.get("thumbnails"))})
+                if contents:
+                    sections.append({"title": sec.get("title", "おすすめ"), "contents": contents})
+        except Exception:
+            pass
+        return sections
+
+    try:
+        return JSONResponse(await cached("homefeed", 600, _load))
+    except Exception as e:
+        return err(f"home feed error: {e}")
+
+
+@app.get("/api/playlist")
+async def api_playlist(id: str = Query(...)):
+    try:
+        data = await cached(f"pl:{id}", 900, functools.partial(run_sync, YTM.get_playlist, id, 40))
+        pl_art = art_of(data.get("thumbnails"))
+        tracks = []
+        for t in data.get("tracks", []):
+            m = map_song(t)
+            if m.get("trackPath"):
+                m["artworkUrl"] = m["artworkUrl"] or pl_art
+                tracks.append(m)
+        return JSONResponse({
+            "playlistId": id,
+            "title": data.get("title", "プレイリスト"),
+            "artworkUrl": pl_art,
+            "tracks": tracks,
+        })
+    except Exception as e:
+        return err(f"playlist error: {e}")
+
+
+# ==================================================================
+# ストリーム抽出 & Range対応プロキシ (実証済み安定版)
+# ==================================================================
+STREAM_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _run_ydl_with_clients(video_id: str, clients: List[str]) -> Dict[str, Any]:
+    ydl_opts: Dict[str, Any] = {
+        "format": "bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http]/bestaudio/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
+        "extractor_args": {
+            "youtube": {"player_client": clients},
+   
