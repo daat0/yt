@@ -537,4 +537,156 @@ def _run_ydl_with_clients(video_id: str, clients: List[str]) -> Dict[str, Any]:
         "remote_components": ["ejs:github"],
         "extractor_args": {
             "youtube": {"player_client": clients},
-   
+   "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
+        },
+    }
+    if os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0:
+        ydl_opts["cookiefile"] = COOKIE_PATH
+    proxy_url = os.environ.get("YT_PROXY", "").strip()
+    if proxy_url:
+        ydl_opts["proxy"] = proxy_url
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+        stream_url = info.get("url")
+        if not stream_url:
+            raise RuntimeError("No stream URL")
+        ext = info.get("ext", "m4a")
+        proto = info.get("protocol", "")
+        if "m3u8" in proto or ".m3u8" in stream_url:
+            raise RuntimeError(f"Unsupported HLS protocol ({proto})")
+        mime = "audio/mp4" if ext in ("m4a", "mp4") else ("audio/webm" if ext == "webm" else "audio/mpeg")
+        return {
+            "url": stream_url,
+            "mime": mime,
+            "ext": ext,
+            "protocol": proto,
+            "client": ",".join(clients),
+            "headers": info.get("http_headers") or {},
+            "exp": time.time() + 1800,
+        }
+
+
+def extract_audio_sync(video_id: str) -> Dict[str, Any]:
+    errors = []
+    for clients in (["android_vr"], ["tv"], ["mweb", "web"], ["ios"]):
+        try:
+            return _run_ydl_with_clients(video_id, clients)
+        except Exception as e:
+            errors.append(f"[{','.join(clients)}] {str(e)[:150]}")
+    raise RuntimeError(" | ".join(errors))
+
+
+async def get_stream_info(video_id: str, force_refresh: bool = False) -> Dict[str, Any]:
+    cached_item = STREAM_CACHE.get(video_id)
+    if not force_refresh and cached_item and cached_item["exp"] > time.time():
+        return cached_item
+    data = await asyncio.to_thread(extract_audio_sync, video_id)
+    STREAM_CACHE[video_id] = data
+    return data
+
+
+@app.get("/api/debug/{video_id}")
+async def debug_stream(video_id: str):
+    pot_ok = False
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as c:
+            await c.get("http://127.0.0.1:4416/ping")
+            pot_ok = True
+    except Exception:
+        pass
+    try:
+        info = await get_stream_info(video_id, force_refresh=True)
+        return {"ok": True, "pot_server": pot_ok, "has_cookies": os.path.exists(COOKIE_PATH), "client": info["client"], "ext": info["ext"], "mime": info["mime"]}
+    except Exception as e:
+        return {"ok": False, "pot_server": pot_ok, "has_cookies": os.path.exists(COOKIE_PATH), "error": str(e)}
+
+
+@app.api_route("/api/stream/{video_id}", methods=["GET", "HEAD"])
+async def api_stream(video_id: str, request: Request, format: Optional[str] = None):
+    try:
+        info = await get_stream_info(video_id)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"音声抽出失敗: {e}")
+
+    if format == "mp3":
+        if request.method == "HEAD":
+            return Response(status_code=200, headers={"Content-Type": "audio/mpeg", "Access-Control-Allow-Origin": "*"})
+        ua = (info["headers"] or {}).get("User-Agent", "Mozilla/5.0")
+        cmd = [
+            "ffmpeg", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+            "-user_agent", ua, "-i", info["url"], "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1"
+        ]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+
+        async def iter_mp3():
+            try:
+                while True:
+                    chunk = await proc.stdout.read(32768)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+
+        return StreamingResponse(iter_mp3(), media_type="audio/mpeg", headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+
+    req_headers = {}
+    if "User-Agent" in (info["headers"] or {}):
+        req_headers["User-Agent"] = info["headers"]["User-Agent"]
+
+    if request.method == "HEAD":
+        req_headers["Range"] = "bytes=0-0"
+    elif request.headers.get("range"):
+        req_headers["Range"] = request.headers["range"]
+
+    upstream = await CLIENT.send(CLIENT.build_request("GET", info["url"], headers=req_headers), stream=True)
+    if upstream.status_code in (403, 410):
+        await upstream.aclose()
+        info = await get_stream_info(video_id, force_refresh=True)
+        if "User-Agent" in (info["headers"] or {}):
+            req_headers["User-Agent"] = info["headers"]["User-Agent"]
+        upstream = await CLIENT.send(CLIENT.build_request("GET", info["url"], headers=req_headers), stream=True)
+
+    if upstream.status_code not in (200, 206):
+        await upstream.aclose()
+        raise HTTPException(status_code=upstream.status_code, detail="上流ストリームエラー")
+
+    ct = upstream.headers.get("content-type", info["mime"])
+    resp_headers = {"Accept-Ranges": "bytes", "Content-Type": ct, "Access-Control-Allow-Origin": "*"}
+
+    if request.method == "HEAD":
+        total_len = None
+        cr = upstream.headers.get("content-range", "")
+        if "/" in cr:
+            total_len = cr.split("/")[-1]
+        elif "content-length" in upstream.headers:
+            total_len = upstream.headers["content-length"]
+        if total_len and total_len.isdigit():
+            resp_headers["Content-Length"] = total_len
+        await upstream.aclose()
+        return Response(status_code=200, headers=resp_headers)
+
+    for h in ("content-length", "content-range"):
+        if h in upstream.headers:
+            resp_headers[h.title()] = upstream.headers[h]
+
+    async def iter_chunks():
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                yield chunk
+        finally:
+            await upstream.aclose()
+
+    return StreamingResponse(iter_chunks(), status_code=upstream.status_code, headers=resp_headers)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "has_cookies": os.path.exists(COOKIE_PATH), "time": time.time()}
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)), http="h11", log_level="info")
