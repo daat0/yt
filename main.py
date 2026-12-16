@@ -16,7 +16,7 @@ from fastapi.responses import StreamingResponse, JSONResponse, Response
 from ytmusicapi import YTMusic
 
 YTM = YTMusic(language="ja", location="JP")
-app = FastAPI(title="Metrolist Ultra Backend", version="3.1")
+app = FastAPI(title="Metrolist Ultra Backend", version="3.2")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -24,7 +24,6 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["*"],
 )
-CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0), follow_redirects=True)
 COOKIE_PATH = "/tmp/cookies.txt"
 
 
@@ -256,7 +255,7 @@ async def api_album(id: str = Query(...)):
 
 
 # ==================================================================
-# トラック解決 (並列プリフェッチ + 正しい公式歌詞パース)
+# トラック解決 (並列プリフェッチ + 公式歌詞パース)
 # ==================================================================
 async def _prefetch_stream(video_id: str):
     try:
@@ -266,7 +265,7 @@ async def _prefetch_stream(video_id: str):
 
 
 @app.get("/api/track")
-async def api_track(id: str = Query(...), request: Request = None):
+async def api_track(id: str = Query(...)):
     if not id:
         return err("missing id", 400)
     asyncio.create_task(_prefetch_stream(id))
@@ -451,9 +450,10 @@ async def api_moods():
 async def api_mood_playlists(params: str = Query(default=""), q: str = Query(default="")):
     try:
         out = []
-        if params:
+        clean_params = params.strip().strip('"')
+        if clean_params:
             try:
-                pls = await run_sync(YTM.get_mood_playlists, params)
+                pls = await run_sync(YTM.get_mood_playlists, clean_params)
                 for p in pls[:12]:
                     out.append({
                         "playlistId": p.get("playlistId") or p.get("browseId") or "",
@@ -522,9 +522,10 @@ async def api_playlist(id: str = Query(...)):
 
 
 # ==================================================================
-# ストリーム抽出 & Range対応プロキシ (実証済み安定版)
+# ストリーム抽出 & Range対応プロキシ (上流403時の自動クライアント切替対応)
 # ==================================================================
 STREAM_CACHE: Dict[str, Dict[str, Any]] = {}
+CLIENT_CANDIDATES = [["android_vr"], ["mweb", "web"], ["tv"], ["ios"]]
 
 
 def _run_ydl_with_clients(video_id: str, clients: List[str]) -> Dict[str, Any]:
@@ -537,7 +538,7 @@ def _run_ydl_with_clients(video_id: str, clients: List[str]) -> Dict[str, Any]:
         "remote_components": ["ejs:github"],
         "extractor_args": {
             "youtube": {"player_client": clients},
-   "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
+            "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
         },
     }
     if os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0:
@@ -567,9 +568,9 @@ def _run_ydl_with_clients(video_id: str, clients: List[str]) -> Dict[str, Any]:
         }
 
 
-def extract_audio_sync(video_id: str) -> Dict[str, Any]:
+def extract_audio_sync(video_id: str, start_idx: int = 0) -> Dict[str, Any]:
     errors = []
-    for clients in (["android_vr"], ["tv"], ["mweb", "web"], ["ios"]):
+    for clients in CLIENT_CANDIDATES[start_idx:]:
         try:
             return _run_ydl_with_clients(video_id, clients)
         except Exception as e:
@@ -581,7 +582,7 @@ async def get_stream_info(video_id: str, force_refresh: bool = False) -> Dict[st
     cached_item = STREAM_CACHE.get(video_id)
     if not force_refresh and cached_item and cached_item["exp"] > time.time():
         return cached_item
-    data = await asyncio.to_thread(extract_audio_sync, video_id)
+    data = await asyncio.to_thread(extract_audio_sync, video_id, 0)
     STREAM_CACHE[video_id] = data
     return data
 
@@ -597,7 +598,14 @@ async def debug_stream(video_id: str):
         pass
     try:
         info = await get_stream_info(video_id, force_refresh=True)
-        return {"ok": True, "pot_server": pot_ok, "has_cookies": os.path.exists(COOKIE_PATH), "client": info["client"], "ext": info["ext"], "mime": info["mime"]}
+        return {
+            "ok": True,
+            "pot_server": pot_ok,
+            "has_cookies": os.path.exists(COOKIE_PATH),
+            "client": info["client"],
+            "ext": info["ext"],
+            "mime": info["mime"],
+        }
     except Exception as e:
         return {"ok": False, "pot_server": pot_ok, "has_cookies": os.path.exists(COOKIE_PATH), "error": str(e)}
 
@@ -633,26 +641,44 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
 
         return StreamingResponse(iter_mp3(), media_type="audio/mpeg", headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
 
-    req_headers = {}
-    if "User-Agent" in (info["headers"] or {}):
-        req_headers["User-Agent"] = info["headers"]["User-Agent"]
+    client = httpx.AsyncClient(follow_redirects=True, timeout=30.0)
+    upstream = None
+    last_status = 0
+    last_client = info["client"]
 
-    if request.method == "HEAD":
-        req_headers["Range"] = "bytes=0-0"
-    elif request.headers.get("range"):
-        req_headers["Range"] = request.headers["range"]
+    # 200/206が返るまでクライアント候補を切り替えながら上流へ接続
+    for idx in range(len(CLIENT_CANDIDATES) + 1):
+        if idx > 0:
+            cand = CLIENT_CANDIDATES[idx - 1]
+            if ",".join(cand) == last_client and idx == 1:
+                continue
+            try:
+                info = await asyncio.to_thread(_run_ydl_with_clients, video_id, cand)
+                STREAM_CACHE[video_id] = info
+                last_client = info["client"]
+            except Exception:
+                continue
 
-    upstream = await CLIENT.send(CLIENT.build_request("GET", info["url"], headers=req_headers), stream=True)
-    if upstream.status_code in (403, 410):
-        await upstream.aclose()
-        info = await get_stream_info(video_id, force_refresh=True)
-        if "User-Agent" in (info["headers"] or {}):
-            req_headers["User-Agent"] = info["headers"]["User-Agent"]
-        upstream = await CLIENT.send(CLIENT.build_request("GET", info["url"], headers=req_headers), stream=True)
+        req_headers = dict(info["headers"] or {})
+        if request.method == "HEAD":
+            req_headers["Range"] = "bytes=0-0"
+        elif request.headers.get("range"):
+            req_headers["Range"] = request.headers["range"]
 
-    if upstream.status_code not in (200, 206):
-        await upstream.aclose()
-        raise HTTPException(status_code=upstream.status_code, detail="上流ストリームエラー")
+        try:
+            upstream = await client.send(client.build_request("GET", info["url"], headers=req_headers), stream=True)
+            last_status = upstream.status_code
+            if upstream.status_code in (200, 206):
+                break
+            await upstream.aclose()
+            upstream = None
+        except Exception:
+            upstream = None
+
+    if not upstream:
+        await client.aclose()
+        STREAM_CACHE.pop(video_id, None)
+        raise HTTPException(status_code=502, detail=f"上流ストリームエラー: HTTP {last_status} (client={last_client})")
 
     ct = upstream.headers.get("content-type", info["mime"])
     resp_headers = {"Accept-Ranges": "bytes", "Content-Type": ct, "Access-Control-Allow-Origin": "*"}
@@ -667,6 +693,7 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
         if total_len and total_len.isdigit():
             resp_headers["Content-Length"] = total_len
         await upstream.aclose()
+        await client.aclose()
         return Response(status_code=200, headers=resp_headers)
 
     for h in ("content-length", "content-range"):
@@ -679,6 +706,7 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
                 yield chunk
         finally:
             await upstream.aclose()
+            await client.aclose()
 
     return StreamingResponse(iter_chunks(), status_code=upstream.status_code, headers=resp_headers)
 
