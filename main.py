@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse, JSONResponse, Response
 from ytmusicapi import YTMusic
 
 YTM = YTMusic(language="ja", location="JP")
-app = FastAPI(title="Metrolist Ultra Backend", version="3.3")
+app = FastAPI(title="Metrolist Ultra Backend", version="3.4")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -29,6 +29,26 @@ app.add_middleware(
 COOKIE_PATH = "/tmp/cookies.txt"
 
 
+def _cookie_header_to_netscape(raw: str) -> str:
+    s = raw.strip()
+    if s.lower().startswith("cookie:"):
+        s = s[7:].strip()
+    lines = ["# Netscape HTTP Cookie File", "# Converted from Cookie header"]
+    for part in s.split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        name, val = part.split("=", 1)
+        name, val = name.strip(), val.strip()
+        if not name:
+            continue
+        if name.startswith("__Host-"):
+            lines.append(f"www.youtube.com\tFALSE\t/\tTRUE\t2147483647\t{name}\t{val}")
+        else:
+            lines.append(f".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{name}\t{val}")
+    return "\n".join(lines) + "\n"
+
+
 def _init_cookies():
     b64 = os.environ.get("YT_COOKIES_B64", "").strip()
     raw = os.environ.get("YT_COOKIES", "").strip()
@@ -37,8 +57,9 @@ def _init_cookies():
             with open(COOKIE_PATH, "wb") as f:
                 f.write(base64.b64decode(b64))
         elif raw:
+            content = raw if ("\t" in raw or "# Netscape" in raw) else _cookie_header_to_netscape(raw)
             with open(COOKIE_PATH, "w", encoding="utf-8") as f:
-                f.write(raw)
+                f.write(content)
     except Exception:
         pass
 
@@ -541,34 +562,53 @@ async def api_playlist(id: str = Query(...)):
 
 
 # ==================================================================
-# ストリーム抽出 & Range対応プロキシ (疎通確認付きフォールバック版)
+# ストリーム抽出 & Range対応プロキシ (Cookie自動対応 & 疎通確認付き)
 # ==================================================================
 STREAM_CACHE: Dict[str, Dict[str, Any]] = {}
-CLIENT_CANDIDATES = [
-    ["android"],
-    ["visionos"],
-    ["android_vr"],
-    ["web_embedded"],
-    ["mweb", "web"],
-    ["tv"],
-    ["ios"],
-]
+
+
+def _has_cookies() -> bool:
+    return os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0
+
+
+def _get_client_candidates() -> List[List[str]]:
+    if _has_cookies():
+        return [
+            ["default"],
+            ["web", "mweb"],
+            ["tv"],
+            ["web_safari"],
+            ["visionos"],
+            ["android"],
+        ]
+    return [
+        ["visionos"],
+        ["android"],
+        ["android_vr"],
+        ["web_embedded"],
+        ["mweb", "web"],
+        ["tv"],
+        ["ios"],
+    ]
 
 
 def _run_ydl_with_clients(video_id: str, clients: List[str]) -> Dict[str, Any]:
+    extractor_args: Dict[str, Any] = {
+        "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
+    }
+    if clients != ["default"]:
+        extractor_args["youtube"] = {"player_client": clients}
+
     ydl_opts: Dict[str, Any] = {
-        "format": "bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http]/bestaudio/best",
+        "format": "bestaudio[vcodec=none][protocol^=http][ext=m4a]/bestaudio[vcodec=none][protocol^=http]/bestaudio[vcodec=none]/bestaudio/best",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
-        "extractor_args": {
-            "youtube": {"player_client": clients},
-            "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
-        },
+        "extractor_args": extractor_args,
     }
-    if os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0:
+    if _has_cookies():
         ydl_opts["cookiefile"] = COOKIE_PATH
     proxy_url = os.environ.get("YT_PROXY", "").strip()
     if proxy_url:
@@ -609,7 +649,7 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False) ->
         return cached_item
 
     errors = []
-    for clients in CLIENT_CANDIDATES:
+    for clients in _get_client_candidates():
         label = ",".join(clients)
         try:
             info = await asyncio.to_thread(_run_ydl_with_clients, video_id, clients)
@@ -635,7 +675,7 @@ async def debug_stream(video_id: str):
         pass
 
     results = []
-    for clients in CLIENT_CANDIDATES:
+    for clients in _get_client_candidates():
         label = ",".join(clients)
         try:
             info = await asyncio.to_thread(_run_ydl_with_clients, video_id, clients)
@@ -653,7 +693,7 @@ async def debug_stream(video_id: str):
     return {
         "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
         "pot_server": pot_ok,
-        "has_cookies": os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0,
+        "has_cookies": _has_cookies(),
         "results": results,
     }
 
@@ -700,7 +740,6 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
 
         upstream = await client.send(client.build_request("GET", info["url"], headers=req_headers), stream=True)
 
-        # キャッシュ期限切れ等で403になったら1回だけキャッシュ破棄して再取得
         if upstream.status_code not in (200, 206):
             await upstream.aclose()
             upstream = None
@@ -763,7 +802,7 @@ def health():
     return {
         "status": "ok",
         "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
-        "has_cookies": os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0,
+        "has_cookies": _has_cookies(),
         "time": time.time(),
     }
 
