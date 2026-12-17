@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse, JSONResponse, Response
 from ytmusicapi import YTMusic
 
 YTM = YTMusic(language="ja", location="JP")
-app = FastAPI(title="Metrolist Ultra Backend", version="3.4")
+app = FastAPI(title="Metrolist Ultra Backend", version="3.5")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -27,6 +27,7 @@ app.add_middleware(
     expose_headers=["*"],
 )
 COOKIE_PATH = "/tmp/cookies.txt"
+COOKIE_INIT_ERR = ""
 
 
 def _cookie_header_to_netscape(raw: str) -> str:
@@ -50,18 +51,26 @@ def _cookie_header_to_netscape(raw: str) -> str:
 
 
 def _init_cookies():
-    b64 = os.environ.get("YT_COOKIES_B64", "").strip()
+    global COOKIE_INIT_ERR
+    COOKIE_INIT_ERR = ""
+    b64 = re.sub(r"\s+", "", os.environ.get("YT_COOKIES_B64", ""))
     raw = os.environ.get("YT_COOKIES", "").strip()
-    try:
-        if b64:
+    if b64:
+        try:
+            padded = b64 + "=" * (-len(b64) % 4)
             with open(COOKIE_PATH, "wb") as f:
-                f.write(base64.b64decode(b64))
-        elif raw:
+                f.write(base64.b64decode(padded))
+            return
+        except Exception as e:
+            COOKIE_INIT_ERR = f"b64_err: {e}"
+    if raw:
+        try:
             content = raw if ("\t" in raw or "# Netscape" in raw) else _cookie_header_to_netscape(raw)
             with open(COOKIE_PATH, "w", encoding="utf-8") as f:
                 f.write(content)
-    except Exception:
-        pass
+            return
+        except Exception as e:
+            COOKIE_INIT_ERR = f"raw_err: {e}"
 
 
 _init_cookies()
@@ -694,6 +703,11 @@ async def debug_stream(video_id: str):
         "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
         "pot_server": pot_ok,
         "has_cookies": _has_cookies(),
+        "cookie_file_size": os.path.getsize(COOKIE_PATH) if os.path.exists(COOKIE_PATH) else 0,
+        "cookie_init_err": COOKIE_INIT_ERR,
+        "yt_env_keys": [k for k in os.environ.keys() if "COOKIE" in k.upper() or k.upper().startswith("YT_")],
+        "env_yt_cookies_len": len(os.environ.get("YT_COOKIES", "")),
+        "env_yt_cookies_b64_len": len(os.environ.get("YT_COOKIES_B64", "")),
         "results": results,
     }
 
@@ -803,6 +817,8 @@ def health():
         "status": "ok",
         "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
         "has_cookies": _has_cookies(),
+        "cookie_init_err": COOKIE_INIT_ERR,
+        "yt_env_keys": [k for k in os.environ.keys() if "COOKIE" in k.upper() or k.upper().startswith("YT_")],
         "time": time.time(),
     }
 
