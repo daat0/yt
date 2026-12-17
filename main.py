@@ -6,7 +6,7 @@ import os
 import re
 import threading
 import time
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 import httpx
 import uvicorn
@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse, JSONResponse, Response
 from ytmusicapi import YTMusic
 
 YTM = YTMusic(language="ja", location="JP")
-app = FastAPI(title="Metrolist Ultra Backend", version="3.5")
+app = FastAPI(title="Metrolist Ultra Backend", version="3.6")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -571,77 +571,126 @@ async def api_playlist(id: str = Query(...)):
 
 
 # ==================================================================
-# ストリーム抽出 & Range対応プロキシ (Cookie自動対応 & 疎通確認付き)
+# ストリーム抽出 & Range対応プロキシ (PO Token/Cookie競合回避 & 診断付き)
 # ==================================================================
 STREAM_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+class _DebugLogger:
+    def __init__(self):
+        self.lines: List[str] = []
+
+    def debug(self, msg: str):
+        self._keep(msg)
+
+    def info(self, msg: str):
+        self._keep(msg)
+
+    def warning(self, msg: str):
+        self._keep("WARN: " + msg)
+
+    def error(self, msg: str):
+        self._keep("ERR: " + msg)
+
+    def _keep(self, msg: str):
+        keys = ("JS runtimes", "yt_dlp_ejs", "PO Token", "pot", "Challenge", "WARN:", "ERR:", "nsig", "player JS")
+        if any(k in msg for k in keys) and len(self.lines) < 20:
+            self.lines.append(msg[:200])
 
 
 def _has_cookies() -> bool:
     return os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0
 
 
-def _get_client_candidates() -> List[List[str]]:
+def _get_stream_attempts() -> List[Tuple[List[str], str]]:
     if _has_cookies():
         return [
-            ["default"],
-            ["web", "mweb"],
-            ["tv"],
-            ["web_safari"],
-            ["visionos"],
-            ["android"],
+            (["default"], "never"),
+            (["web_creator"], "never"),
+            (["web", "mweb"], "never"),
+            (["tv"], "never"),
+            (["web_safari"], "never"),
+            (["default"], "auto"),
+            (["web_creator"], "auto"),
+            (["mweb"], "auto"),
         ]
     return [
-        ["visionos"],
-        ["android"],
-        ["android_vr"],
-        ["web_embedded"],
-        ["mweb", "web"],
-        ["tv"],
-        ["ios"],
+        (["visionos"], "auto"),
+        (["android"], "auto"),
+        (["android_vr"], "auto"),
+        (["web_embedded"], "auto"),
+        (["mweb", "web"], "auto"),
+        (["tv"], "auto"),
+        (["ios"], "auto"),
     ]
 
 
-def _run_ydl_with_clients(video_id: str, clients: List[str]) -> Dict[str, Any]:
+def _run_ydl_with_clients(
+    video_id: str,
+    clients: List[str],
+    fetch_pot: str = "auto",
+    allow_hls: bool = False,
+    capture_debug: bool = False,
+) -> Dict[str, Any]:
+    yt_args: Dict[str, Any] = {"fetch_pot": [fetch_pot]}
+    if clients != ["default"]:
+        yt_args["player_client"] = clients
+
     extractor_args: Dict[str, Any] = {
+        "youtube": yt_args,
         "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
     }
-    if clients != ["default"]:
-        extractor_args["youtube"] = {"player_client": clients}
 
+    fmt = (
+        "bestaudio[vcodec=none][ext=m4a]/bestaudio[vcodec=none]/bestaudio/best"
+        if allow_hls
+        else "bestaudio[vcodec=none][protocol^=http][ext=m4a]/bestaudio[vcodec=none][protocol^=http]/bestaudio[vcodec=none]/bestaudio/best"
+    )
+
+    logger = _DebugLogger() if capture_debug else None
     ydl_opts: Dict[str, Any] = {
-        "format": "bestaudio[vcodec=none][protocol^=http][ext=m4a]/bestaudio[vcodec=none][protocol^=http]/bestaudio[vcodec=none]/bestaudio/best",
-        "quiet": True,
-        "no_warnings": True,
+        "format": fmt,
+        "quiet": not capture_debug,
+        "verbose": capture_debug,
+        "no_warnings": not capture_debug,
         "noplaylist": True,
         "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
         "extractor_args": extractor_args,
     }
+    if logger:
+        ydl_opts["logger"] = logger
     if _has_cookies():
         ydl_opts["cookiefile"] = COOKIE_PATH
     proxy_url = os.environ.get("YT_PROXY", "").strip()
     if proxy_url:
         ydl_opts["proxy"] = proxy_url
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-        stream_url = info.get("url")
-        if not stream_url:
-            raise RuntimeError("No stream URL")
-        ext = info.get("ext", "m4a")
-        proto = info.get("protocol", "")
-        if "m3u8" in proto or ".m3u8" in stream_url:
-            raise RuntimeError(f"Unsupported HLS protocol ({proto})")
-        mime = "audio/mp4" if ext in ("m4a", "mp4") else ("audio/webm" if ext == "webm" else "audio/mpeg")
-        return {
-            "url": stream_url,
-            "mime": mime,
-            "ext": ext,
-            "protocol": proto,
-            "client": ",".join(clients),
-            "headers": info.get("http_headers") or {},
-            "exp": time.time() + 1800,
-        }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+            stream_url = info.get("url")
+            if not stream_url:
+                raise RuntimeError("No stream URL")
+            ext = info.get("ext", "m4a")
+            proto = info.get("protocol", "")
+            if not allow_hls and ("m3u8" in proto or ".m3u8" in stream_url):
+                raise RuntimeError(f"Unsupported HLS protocol ({proto})")
+            mime = "audio/mp4" if ext in ("m4a", "mp4") else ("audio/webm" if ext == "webm" else "audio/mpeg")
+            return {
+                "url": stream_url,
+                "mime": mime,
+                "ext": ext,
+                "protocol": proto,
+                "client": f"{','.join(clients)}(pot={fetch_pot})",
+                "headers": info.get("http_headers") or {},
+                "exp": time.time() + 1800,
+                "debug_logs": logger.lines if logger else [],
+            }
+    except Exception as e:
+        if logger:
+            e._debug_logs = logger.lines  # type: ignore[attr-defined]
+        raise
 
 
 async def _probe_stream(info: Dict[str, Any]) -> int:
@@ -658,10 +707,10 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False) ->
         return cached_item
 
     errors = []
-    for clients in _get_client_candidates():
-        label = ",".join(clients)
+    for clients, fetch_pot in _get_stream_attempts():
+        label = f"{','.join(clients)}(pot={fetch_pot})"
         try:
-            info = await asyncio.to_thread(_run_ydl_with_clients, video_id, clients)
+            info = await asyncio.to_thread(_run_ydl_with_clients, video_id, clients, fetch_pot, False, False)
             status = await _probe_stream(info)
             if status in (200, 206):
                 STREAM_CACHE[video_id] = info
@@ -684,19 +733,26 @@ async def debug_stream(video_id: str):
         pass
 
     results = []
-    for clients in _get_client_candidates():
-        label = ",".join(clients)
+    verbose_sample: List[str] = []
+    for idx, (clients, fetch_pot) in enumerate(_get_stream_attempts()):
+        label = f"{','.join(clients)}(pot={fetch_pot})"
+        cap = (idx == 0)
         try:
-            info = await asyncio.to_thread(_run_ydl_with_clients, video_id, clients)
+            info = await asyncio.to_thread(_run_ydl_with_clients, video_id, clients, fetch_pot, True, cap)
+            if cap:
+                verbose_sample = info.get("debug_logs", [])
             status = await _probe_stream(info)
             results.append({
                 "client": label,
                 "extract": "ok",
                 "http_status": status,
                 "ext": info["ext"],
+                "protocol": info["protocol"],
                 "mime": info["mime"],
             })
         except Exception as e:
+            if cap:
+                verbose_sample = getattr(e, "_debug_logs", [])
             results.append({"client": label, "extract": "fail", "error": str(e)[:160]})
 
     return {
@@ -706,8 +762,7 @@ async def debug_stream(video_id: str):
         "cookie_file_size": os.path.getsize(COOKIE_PATH) if os.path.exists(COOKIE_PATH) else 0,
         "cookie_init_err": COOKIE_INIT_ERR,
         "yt_env_keys": [k for k in os.environ.keys() if "COOKIE" in k.upper() or k.upper().startswith("YT_")],
-        "env_yt_cookies_len": len(os.environ.get("YT_COOKIES", "")),
-        "env_yt_cookies_b64_len": len(os.environ.get("YT_COOKIES_B64", "")),
+        "verbose_sample": verbose_sample,
         "results": results,
     }
 
