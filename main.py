@@ -654,7 +654,7 @@ def _run_ydl_with_clients(
         "verbose": capture_debug,
         "no_warnings": not capture_debug,
         "noplaylist": True,
-        "js_runtimes": {"node": {}},
+    "js_runtimes": {"deno": {}, "node": {}},
         "remote_components": ["ejs:github"],
         "extractor_args": extractor_args,
     }
