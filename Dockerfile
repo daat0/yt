@@ -14,7 +14,7 @@ COPY --from=bgutil /app /opt/bgutil
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 COPY main.py start.sh ./
 RUN chmod +x start.sh
 
