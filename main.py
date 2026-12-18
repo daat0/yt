@@ -28,6 +28,7 @@ STREAM_LOCKS: Dict[str, asyncio.Lock] = {}
 HTTP_CLIENT: Optional[httpx.AsyncClient] = None
 LAST_GOOD_CLIENT: Optional[Tuple[List[str], str]] = None
 POT_STATE: Dict[str, Any] = {"ok": False, "checked_at": 0.0}
+YDL_SEMAPHORE = asyncio.Semaphore(2)
 
 
 def get_http_client() -> httpx.AsyncClient:
@@ -75,7 +76,7 @@ async def lifespan(app: FastAPI):
         await HTTP_CLIENT.aclose()
 
 
-app = FastAPI(title="Metrolist Ultra Backend", version="3.9", lifespan=lifespan)
+app = FastAPI(title="Metrolist Ultra Backend", version="3.10", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -626,7 +627,7 @@ async def api_playlist(id: str = Query(...)):
 
 
 # ==================================================================
-# ストリーム抽出 & 高安定プロキシ (SABR/HLS完全救済 + チャンク自動再接続)
+# ストリーム抽出 & 高安定プロキシ (同時キャッシュ + 4MBリトライ + HLS救済)
 # ==================================================================
 class _DebugLogger:
     def __init__(self):
@@ -766,6 +767,46 @@ async def _materialize_hls(video_id: str, hls_info: Dict[str, Any]) -> Dict[str,
     }
 
 
+def _extract_sibling_candidate(raw_info: Dict[str, Any], target_ext: str, main_headers: Dict[str, str], client_label: str) -> Optional[Dict[str, Any]]:
+    formats = raw_info.get("formats") or []
+    best_f = None
+    best_abr = -1.0
+    for f in formats:
+        if not isinstance(f, dict):
+            continue
+        if f.get("ext") != target_ext:
+            continue
+        if f.get("vcodec") != "none":
+            continue
+        proto = f.get("protocol", "")
+        if proto not in ("http", "https") or f.get("fragments"):
+            continue
+        url = f.get("url")
+        if not url or "n=" in url and "ratebypass" not in url:
+            # 署名/nsigが解決済みの可能性が高いものも後段の_probe_streamで必ず検証する
+            pass
+        abr = float(f.get("abr") or f.get("tbr") or 0)
+        if abr >= best_abr:
+            best_abr = abr
+            best_f = f
+    if not best_f or not best_f.get("url"):
+        return None
+    now = time.time()
+    mime = "audio/webm" if target_ext == "webm" else "audio/mp4"
+    return {
+        "url": best_f["url"],
+        "mime": mime,
+        "ext": target_ext,
+        "protocol": best_f.get("protocol", "https"),
+        "is_hls": False,
+        "total_size": int(best_f.get("filesize") or best_f.get("filesize_approx") or 0),
+        "client": client_label,
+        "headers": best_f.get("http_headers") or main_headers or {},
+        "created_at": now,
+        "exp": now + 900,
+    }
+
+
 def _run_ydl_with_clients(
     video_id: str,
     clients: List[str],
@@ -783,7 +824,6 @@ def _run_ydl_with_clients(
     if use_pot:
         extractor_args["youtubepot-bgutilhttp"] = {"base_url": ["http://127.0.0.1:4416"]}
 
-    # 音声単体HTTP -> 音声単体その他 -> 事前マージMP4(format 18救済) -> 最終フォールバック(HLS含む)
     if prefer == "webm":
         fmt = (
             "bestaudio[vcodec=none][protocol^=http][protocol!=http_dash_segments][ext=webm]/"
@@ -834,6 +874,10 @@ def _run_ydl_with_clients(
                 raise RuntimeError(f"Unsupported HLS/segmented protocol ({proto})")
             mime = "audio/mp4" if ext in ("m4a", "mp4") else ("audio/webm" if ext == "webm" else "audio/mpeg")
             now = time.time()
+            label = f"{','.join(clients)}(pot={fetch_pot})"
+            hdrs = info.get("http_headers") or {}
+            sibling_ext = "m4a" if prefer == "webm" else "webm"
+            sibling = None if is_hls else _extract_sibling_candidate(info, sibling_ext, hdrs, label)
             return {
                 "url": stream_url,
                 "mime": mime,
@@ -841,8 +885,10 @@ def _run_ydl_with_clients(
                 "protocol": proto,
                 "is_hls": is_hls,
                 "total_size": int(info.get("filesize") or info.get("filesize_approx") or 0),
-                "client": f"{','.join(clients)}(pot={fetch_pot})",
-                "headers": info.get("http_headers") or {},
+                "client": label,
+                "headers": hdrs,
+                "sibling": sibling,
+                "sibling_ext": sibling_ext,
                 "created_at": now,
                 "exp": now + 900,
                 "debug_logs": logger.lines if logger else [],
@@ -869,6 +915,23 @@ async def _probe_stream(info: Dict[str, Any]) -> Tuple[int, int]:
     return r.status_code, total
 
 
+async def _cache_sibling_if_valid(video_id: str, sibling_ext: str, sibling: Optional[Dict[str, Any]]):
+    if not sibling:
+        return
+    sib_key = f"{video_id}:{sibling_ext}"
+    if sib_key in STREAM_CACHE and STREAM_CACHE[sib_key]["exp"] > time.time():
+        return
+    try:
+        st, tot = await _probe_stream(sibling)
+        if st in (200, 206):
+            if tot > 0:
+                sibling["total_size"] = tot
+            if sibling["total_size"] == 0 or sibling["total_size"] >= 8192:
+                STREAM_CACHE[sib_key] = sibling
+    except Exception:
+        pass
+
+
 async def get_working_stream_info(video_id: str, force_refresh: bool = False, prefer: str = "m4a") -> Dict[str, Any]:
     global LAST_GOOD_CLIENT
     cache_key = f"{video_id}:{prefer}"
@@ -878,7 +941,7 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False, pr
             return cached_item
 
     pot_ok = await _is_pot_available()
-    async with _get_video_lock(cache_key):
+    async with _get_video_lock(video_id):
         cached_item = STREAM_CACHE.get(cache_key)
         if cached_item and cached_item["exp"] > time.time():
             if not force_refresh or (time.time() - cached_item.get("created_at", 0) < 15):
@@ -887,36 +950,40 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False, pr
         errors = []
         hls_candidate: Optional[Dict[str, Any]] = None
 
-        for clients, fetch_pot in _get_stream_attempts():
-            label = f"{','.join(clients)}(pot={fetch_pot})"
-            try:
-                info = await asyncio.to_thread(
-                    _run_ydl_with_clients, video_id, clients, fetch_pot, True, False, prefer, pot_ok
-                )
-                status, probed_total = await _probe_stream(info)
-                if status not in (200, 206):
-                    errors.append(f"[{label}] upstream HTTP {status}")
-                    continue
+        async with YDL_SEMAPHORE:
+            for clients, fetch_pot in _get_stream_attempts():
+                label = f"{','.join(clients)}(pot={fetch_pot})"
+                try:
+                    info = await asyncio.to_thread(
+                        _run_ydl_with_clients, video_id, clients, fetch_pot, True, False, prefer, pot_ok
+                    )
+                    status, probed_total = await _probe_stream(info)
+                    if status not in (200, 206):
+                        errors.append(f"[{label}] upstream HTTP {status}")
+                        continue
 
-                if info.get("is_hls"):
-                    if hls_candidate is None:
-                        hls_candidate = info
-                    errors.append(f"[{label}] HLS-only({info['protocol']})")
-                    continue
+                    if info.get("is_hls"):
+                        if hls_candidate is None:
+                            hls_candidate = info
+                        errors.append(f"[{label}] HLS-only({info['protocol']})")
+                        continue
 
-                if probed_total > 0:
-                    info["total_size"] = probed_total
-                if info["total_size"] > 0 and info["total_size"] < 8192:
-                    errors.append(f"[{label}] file too small ({info['total_size']}B)")
-                    continue
+                    if probed_total > 0:
+                        info["total_size"] = probed_total
+                    if info["total_size"] > 0 and info["total_size"] < 8192:
+                        errors.append(f"[{label}] file too small ({info['total_size']}B)")
+                        continue
 
-                LAST_GOOD_CLIENT = (clients, fetch_pot)
-                STREAM_CACHE[cache_key] = info
-                return info
-            except Exception as e:
-                errors.append(f"[{label}] {str(e)[:120]}")
+                    sibling = info.pop("sibling", None)
+                    sibling_ext = info.pop("sibling_ext", "")
+                    LAST_GOOD_CLIENT = (clients, fetch_pot)
+                    STREAM_CACHE[cache_key] = info
+                    if sibling and sibling_ext:
+                        asyncio.create_task(_cache_sibling_if_valid(video_id, sibling_ext, sibling))
+                    return info
+                except Exception as e:
+                    errors.append(f"[{label}] {str(e)[:120]}")
 
-        # 直リンクHTTPが1つも取れなかった場合はHLSをローカルファイル化して救済
         if hls_candidate is not None:
             try:
                 mat = await _materialize_hls(video_id, hls_candidate)
@@ -993,7 +1060,6 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
     req_range = request.headers.get("range")
     req_start, req_end = _parse_range_header(req_range)
 
-    # HLSからローカルファイル化された場合はファイルから直接Range配信
     if info.get("local_path") and os.path.exists(info["local_path"]):
         fpath = info["local_path"]
         fsize = os.path.getsize(fpath)
@@ -1079,7 +1145,7 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
     if total_size > 0 and req_start >= total_size:
         return Response(status_code=416, headers={"Content-Range": f"bytes */{total_size}", "Access-Control-Allow-Origin": "*"})
 
-    chunk_sz = 1572864
+    chunk_sz = 4194304 # 4MB単位で接続回数を削減
     use_resilient_chunking = (req_end is None and total_size > 0)
     first_end = min(req_start + chunk_sz - 1, total_size - 1) if use_resilient_chunking else req_end
 
@@ -1152,6 +1218,8 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
                         try:
                             if attempt > 0:
                                 cur_info = await get_working_stream_info(video_id, force_refresh=True, prefer=pref)
+                                if cur_info.get("total_size") and cur_info["total_size"] != total_size:
+                                    return
                             cur_up = await _open_range(cur_info, pos, end)
                             if cur_up.status_code not in (200, 206):
                                 await cur_up.aclose()
