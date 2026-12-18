@@ -69,14 +69,14 @@ async def _is_pot_available() -> bool:
 async def lifespan(app: FastAPI):
     get_http_client()
     await _is_pot_available()
-    print(f"Metrolist Backend starting | yt-dlp={getattr(yt_dlp.version, '__version__', 'unknown')} | pot={POT_STATE['ok']}")
+    print(f"Metrolist Backend starting | yt-dlp={getattr(yt_dlp.version, '__version__', 'unknown')} | pot={POT_STATE['ok']}", flush=True)
     yield
     global HTTP_CLIENT
     if HTTP_CLIENT is not None and not HTTP_CLIENT.is_closed:
         await HTTP_CLIENT.aclose()
 
 
-app = FastAPI(title="Metrolist Ultra Backend", version="3.10", lifespan=lifespan)
+app = FastAPI(title="Metrolist Ultra Backend", version="3.11", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -627,7 +627,7 @@ async def api_playlist(id: str = Query(...)):
 
 
 # ==================================================================
-# ストリーム抽出 & 高安定プロキシ (同時キャッシュ + 4MBリトライ + HLS救済)
+# ストリーム抽出 & 高安定プロキシ (実績クライアント優先 + 同時キャッシュ + HLS救済)
 # ==================================================================
 class _DebugLogger:
     def __init__(self):
@@ -658,18 +658,26 @@ def _has_cookies() -> bool:
 def _get_stream_attempts() -> List[Tuple[List[str], str]]:
     if _has_cookies():
         base = [
-            (["default"], "auto"),
-            (["web_creator", "mweb"], "auto"),
-            (["tv_simply", "tv"], "auto"),
             (["default"], "never"),
+            (["web_creator"], "never"),
+            (["web", "mweb"], "never"),
+            (["tv"], "never"),
             (["web_safari"], "never"),
+            (["default"], "auto"),
+            (["web_creator"], "auto"),
+            (["mweb"], "auto"),
         ]
     else:
+        # 実績ベース(13:04時点で全曲成功した構成)を全て維持
         base = [
-            (["default"], "auto"),
-            (["tv_simply", "web_embedded"], "auto"),
-            (["tv", "mweb"], "auto"),
+            (["android_vr"], "auto"),
+            (["web_embedded"], "auto"),
+            (["tv"], "auto"),
             (["visionos"], "auto"),
+            (["mweb", "web"], "auto"),
+            (["android"], "auto"),
+            (["ios"], "auto"),
+            (["default"], "auto"),
         ]
 
     if LAST_GOOD_CLIENT is not None:
@@ -781,15 +789,13 @@ def _extract_sibling_candidate(raw_info: Dict[str, Any], target_ext: str, main_h
         proto = f.get("protocol", "")
         if proto not in ("http", "https") or f.get("fragments"):
             continue
-        url = f.get("url")
-        if not url or "n=" in url and "ratebypass" not in url:
-            # 署名/nsigが解決済みの可能性が高いものも後段の_probe_streamで必ず検証する
-            pass
+        if not f.get("url"):
+            continue
         abr = float(f.get("abr") or f.get("tbr") or 0)
         if abr >= best_abr:
             best_abr = abr
             best_f = f
-    if not best_f or not best_f.get("url"):
+    if not best_f:
         return None
     now = time.time()
     mime = "audio/webm" if target_ext == "webm" else "audio/mp4"
@@ -847,8 +853,8 @@ def _run_ydl_with_clients(
         "verbose": capture_debug,
         "no_warnings": not capture_debug,
         "noplaylist": True,
-        "socket_timeout": 12,
-        "retries": 2,
+        "socket_timeout": 10,
+        "retries": 1,
         "js_runtimes": {"deno": {}, "node": {}},
         "remote_components": ["ejs:github"],
         "extractor_args": extractor_args,
@@ -978,6 +984,7 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False, pr
                     sibling_ext = info.pop("sibling_ext", "")
                     LAST_GOOD_CLIENT = (clients, fetch_pot)
                     STREAM_CACHE[cache_key] = info
+                    print(f"[STREAM OK] {video_id} ({prefer}) -> {label} ext={info['ext']} size={info['total_size']}", flush=True)
                     if sibling and sibling_ext:
                         asyncio.create_task(_cache_sibling_if_valid(video_id, sibling_ext, sibling))
                     return info
@@ -988,10 +995,12 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False, pr
             try:
                 mat = await _materialize_hls(video_id, hls_candidate)
                 STREAM_CACHE[cache_key] = mat
+                print(f"[STREAM HLS->FILE] {video_id} ({prefer}) -> {mat['client']} ext={mat['ext']}", flush=True)
                 return mat
             except Exception as he:
                 errors.append(f"[hls-remux] {str(he)[:120]}")
 
+        print(f"[STREAM FAIL] {video_id} ({prefer}): {' | '.join(errors)[:300]}", flush=True)
         raise RuntimeError(" | ".join(errors))
 
 
@@ -1145,7 +1154,7 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
     if total_size > 0 and req_start >= total_size:
         return Response(status_code=416, headers={"Content-Range": f"bytes */{total_size}", "Access-Control-Allow-Origin": "*"})
 
-    chunk_sz = 4194304 # 4MB単位で接続回数を削減
+    chunk_sz = 4194304
     use_resilient_chunking = (req_end is None and total_size > 0)
     first_end = min(req_start + chunk_sz - 1, total_size - 1) if use_resilient_chunking else req_end
 
