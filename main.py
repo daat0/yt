@@ -25,6 +25,8 @@ COOKIE_INIT_ERR = ""
 STREAM_CACHE: Dict[str, Dict[str, Any]] = {}
 STREAM_LOCKS: Dict[str, asyncio.Lock] = {}
 HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+LAST_GOOD_CLIENT: Optional[Tuple[List[str], str]] = None
+POT_STATE: Dict[str, Any] = {"ok": False, "checked_at": 0.0}
 
 
 def get_http_client() -> httpx.AsyncClient:
@@ -38,24 +40,40 @@ def get_http_client() -> httpx.AsyncClient:
     return HTTP_CLIENT
 
 
-def _get_video_lock(video_id: str) -> asyncio.Lock:
-    lock = STREAM_LOCKS.get(video_id)
+def _get_video_lock(cache_key: str) -> asyncio.Lock:
+    lock = STREAM_LOCKS.get(cache_key)
     if lock is None:
         lock = asyncio.Lock()
-        STREAM_LOCKS[video_id] = lock
+        STREAM_LOCKS[cache_key] = lock
     return lock
+
+
+async def _is_pot_available() -> bool:
+    now = time.time()
+    if now - POT_STATE["checked_at"] < 180:
+        return bool(POT_STATE["ok"])
+    ok = False
+    try:
+        r = await get_http_client().get("http://127.0.0.1:4416/ping", timeout=1.0)
+        ok = r.status_code < 500
+    except Exception:
+        ok = False
+    POT_STATE["ok"] = ok
+    POT_STATE["checked_at"] = now
+    return ok
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     get_http_client()
+    await _is_pot_available()
     yield
     global HTTP_CLIENT
     if HTTP_CLIENT is not None and not HTTP_CLIENT.is_closed:
         await HTTP_CLIENT.aclose()
 
 
-app = FastAPI(title="Metrolist Ultra Backend", version="3.7", lifespan=lifespan)
+app = FastAPI(title="Metrolist Ultra Backend", version="3.8", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -343,7 +361,7 @@ async def api_album(id: str = Query(...)):
 # ==================================================================
 async def _prefetch_stream(video_id: str):
     try:
-        await get_working_stream_info(video_id)
+        await get_working_stream_info(video_id, prefer="m4a")
     except Exception:
         pass
 
@@ -606,7 +624,7 @@ async def api_playlist(id: str = Query(...)):
 
 
 # ==================================================================
-# ストリーム抽出 & Range対応プロキシ (Singleflight + 共有クライアント)
+# ストリーム抽出 & 高安定プロキシ (適応型クライアント + チャンク自動再接続)
 # ==================================================================
 class _DebugLogger:
     def __init__(self):
@@ -636,7 +654,7 @@ def _has_cookies() -> bool:
 
 def _get_stream_attempts() -> List[Tuple[List[str], str]]:
     if _has_cookies():
-        return [
+        base = [
             (["default"], "auto"),
             (["web_creator"], "auto"),
             (["mweb"], "auto"),
@@ -646,15 +664,25 @@ def _get_stream_attempts() -> List[Tuple[List[str], str]]:
             (["web", "mweb"], "never"),
             (["web_safari"], "never"),
         ]
-    return [
-        (["android_vr"], "auto"),
-        (["visionos"], "auto"),
-        (["android"], "auto"),
-        (["web_embedded"], "auto"),
-        (["mweb", "web"], "auto"),
-        (["tv"], "auto"),
-        (["ios"], "auto"),
-    ]
+    else:
+        base = [
+            (["android_vr"], "auto"),
+            (["tv"], "auto"),
+            (["web_embedded"], "auto"),
+            (["visionos"], "auto"),
+            (["mweb", "web"], "auto"),
+            (["android"], "auto"),
+            (["ios"], "auto"),
+        ]
+
+    # 直近で成功したクライアントがあれば最優先で最初に試す（初回再生を高速化）
+    if LAST_GOOD_CLIENT is not None:
+        ordered = [LAST_GOOD_CLIENT]
+        for item in base:
+            if item != LAST_GOOD_CLIENT:
+                ordered.append(item)
+        return ordered
+    return base
 
 
 def _run_ydl_with_clients(
@@ -663,21 +691,29 @@ def _run_ydl_with_clients(
     fetch_pot: str = "auto",
     allow_hls: bool = False,
     capture_debug: bool = False,
+    prefer: str = "m4a",
+    use_pot: bool = True,
 ) -> Dict[str, Any]:
-    yt_args: Dict[str, Any] = {"fetch_pot": [fetch_pot]}
+    yt_args: Dict[str, Any] = {"fetch_pot": [fetch_pot if use_pot else "never"]}
     if clients != ["default"]:
         yt_args["player_client"] = clients
 
-    extractor_args: Dict[str, Any] = {
-        "youtube": yt_args,
-        "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
-    }
+    extractor_args: Dict[str, Any] = {"youtube": yt_args}
+    if use_pot:
+        extractor_args["youtubepot-bgutilhttp"] = {"base_url": ["http://127.0.0.1:4416"]}
 
-    fmt = (
-        "bestaudio[vcodec=none][ext=m4a]/bestaudio[vcodec=none]/bestaudio/best"
-        if allow_hls
-        else "bestaudio[vcodec=none][protocol^=http][ext=m4a]/bestaudio[vcodec=none][protocol^=http]/bestaudio[vcodec=none]/bestaudio/best"
-    )
+    if prefer == "webm":
+        fmt = (
+            "bestaudio[vcodec=none][acodec!=none][ext=webm]/bestaudio[vcodec=none][acodec!=none]"
+            if allow_hls
+            else "bestaudio[vcodec=none][acodec!=none][protocol^=http][protocol!=http_dash_segments][ext=webm]/bestaudio[vcodec=none][acodec!=none][protocol^=http][protocol!=http_dash_segments][ext=m4a]/bestaudio[vcodec=none][acodec!=none][protocol^=http][protocol!=http_dash_segments]"
+        )
+    else:
+        fmt = (
+            "bestaudio[vcodec=none][acodec!=none][ext=m4a]/bestaudio[vcodec=none][acodec!=none]"
+            if allow_hls
+            else "bestaudio[vcodec=none][acodec!=none][protocol^=http][protocol!=http_dash_segments][ext=m4a]/bestaudio[vcodec=none][acodec!=none][protocol^=http][protocol!=http_dash_segments]"
+        )
 
     logger = _DebugLogger() if capture_debug else None
     ydl_opts: Dict[str, Any] = {
@@ -686,7 +722,7 @@ def _run_ydl_with_clients(
         "verbose": capture_debug,
         "no_warnings": not capture_debug,
         "noplaylist": True,
-        "socket_timeout": 15,
+        "socket_timeout": 12,
         "retries": 2,
         "js_runtimes": {"deno": {}, "node": {}},
         "remote_components": ["ejs:github"],
@@ -708,8 +744,8 @@ def _run_ydl_with_clients(
                 raise RuntimeError("No stream URL")
             ext = info.get("ext", "m4a")
             proto = info.get("protocol", "")
-            if not allow_hls and ("m3u8" in proto or ".m3u8" in stream_url):
-                raise RuntimeError(f"Unsupported HLS protocol ({proto})")
+            if not allow_hls and (info.get("fragments") or "dash" in proto or "m3u8" in proto or ".m3u8" in stream_url):
+                raise RuntimeError(f"Unsupported segmented/HLS protocol ({proto})")
             mime = "audio/mp4" if ext in ("m4a", "mp4") else ("audio/webm" if ext == "webm" else "audio/mpeg")
             now = time.time()
             return {
@@ -717,6 +753,7 @@ def _run_ydl_with_clients(
                 "mime": mime,
                 "ext": ext,
                 "protocol": proto,
+                "total_size": int(info.get("filesize") or info.get("filesize_approx") or 0),
                 "client": f"{','.join(clients)}(pot={fetch_pot})",
                 "headers": info.get("http_headers") or {},
                 "created_at": now,
@@ -729,25 +766,33 @@ def _run_ydl_with_clients(
         raise
 
 
-async def _probe_stream(info: Dict[str, Any]) -> int:
+async def _probe_stream(info: Dict[str, Any]) -> Tuple[int, int]:
     req_headers = dict(info["headers"] or {})
     req_headers["Range"] = "bytes=0-0"
     req_headers["Accept-Encoding"] = "identity"
     c = get_http_client()
     r = await c.get(info["url"], headers=req_headers)
-    return r.status_code
+    total = 0
+    cr = r.headers.get("content-range", "")
+    if "/" in cr and cr.split("/")[-1].isdigit():
+        total = int(cr.split("/")[-1])
+    elif r.status_code == 200 and r.headers.get("content-length", "").isdigit():
+        total = int(r.headers["content-length"])
+    return r.status_code, total
 
 
-async def get_working_stream_info(video_id: str, force_refresh: bool = False) -> Dict[str, Any]:
+async def get_working_stream_info(video_id: str, force_refresh: bool = False, prefer: str = "m4a") -> Dict[str, Any]:
+    global LAST_GOOD_CLIENT
+    cache_key = f"{video_id}:{prefer}"
     if not force_refresh:
-        cached_item = STREAM_CACHE.get(video_id)
+        cached_item = STREAM_CACHE.get(cache_key)
         if cached_item and cached_item["exp"] > time.time():
             return cached_item
 
-    async with _get_video_lock(video_id):
-        cached_item = STREAM_CACHE.get(video_id)
+    pot_ok = await _is_pot_available()
+    async with _get_video_lock(cache_key):
+        cached_item = STREAM_CACHE.get(cache_key)
         if cached_item and cached_item["exp"] > time.time():
-            # 他のリクエストがつい15秒以内に再取得済みならそれを返す（多重抽出防止）
             if not force_refresh or (time.time() - cached_item.get("created_at", 0) < 15):
                 return cached_item
 
@@ -755,10 +800,18 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False) ->
         for clients, fetch_pot in _get_stream_attempts():
             label = f"{','.join(clients)}(pot={fetch_pot})"
             try:
-                info = await asyncio.to_thread(_run_ydl_with_clients, video_id, clients, fetch_pot, False, False)
-                status = await _probe_stream(info)
+                info = await asyncio.to_thread(
+                    _run_ydl_with_clients, video_id, clients, fetch_pot, False, False, prefer, pot_ok
+                )
+                status, probed_total = await _probe_stream(info)
                 if status in (200, 206):
-                    STREAM_CACHE[video_id] = info
+                    if probed_total > 0:
+                        info["total_size"] = probed_total
+                    if info["total_size"] > 0 and info["total_size"] < 8192:
+                        errors.append(f"[{label}] file too small ({info['total_size']}B)")
+                        continue
+                    LAST_GOOD_CLIENT = (clients, fetch_pot)
+                    STREAM_CACHE[cache_key] = info
                     return info
                 errors.append(f"[{label}] upstream HTTP {status}")
             except Exception as e:
@@ -769,27 +822,24 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False) ->
 
 @app.get("/api/debug/{video_id}")
 async def debug_stream(video_id: str):
-    pot_ok = False
-    try:
-        r = await get_http_client().get("http://127.0.0.1:4416/ping", timeout=2.0)
-        pot_ok = r.status_code < 500
-    except Exception:
-        pass
-
+    pot_ok = await _is_pot_available()
     results = []
     verbose_sample: List[str] = []
     for idx, (clients, fetch_pot) in enumerate(_get_stream_attempts()):
         label = f"{','.join(clients)}(pot={fetch_pot})"
         cap = (idx == 0)
         try:
-            info = await asyncio.to_thread(_run_ydl_with_clients, video_id, clients, fetch_pot, True, cap)
+            info = await asyncio.to_thread(
+                _run_ydl_with_clients, video_id, clients, fetch_pot, True, cap, "m4a", pot_ok
+            )
             if cap:
                 verbose_sample = info.get("debug_logs", [])
-            status = await _probe_stream(info)
+            status, total = await _probe_stream(info)
             results.append({
                 "client": label,
                 "extract": "ok",
                 "http_status": status,
+                "total_size": total,
                 "ext": info["ext"],
                 "protocol": info["protocol"],
                 "mime": info["mime"],
@@ -802,6 +852,7 @@ async def debug_stream(video_id: str):
     return {
         "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
         "pot_server": pot_ok,
+        "last_good_client": LAST_GOOD_CLIENT,
         "has_cookies": _has_cookies(),
         "cookie_file_size": os.path.getsize(COOKIE_PATH) if os.path.exists(COOKIE_PATH) else 0,
         "cookie_init_err": COOKIE_INIT_ERR,
@@ -811,10 +862,22 @@ async def debug_stream(video_id: str):
     }
 
 
+def _parse_range_header(range_hdr: Optional[str]) -> Tuple[int, Optional[int]]:
+    if not range_hdr:
+        return 0, None
+    m = re.match(r"bytes=(\d+)-(\d*)", range_hdr.strip())
+    if not m:
+        return 0, None
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) else None
+    return start, end
+
+
 @app.api_route("/api/stream/{video_id}", methods=["GET", "HEAD"])
-async def api_stream(video_id: str, request: Request, format: Optional[str] = None):
+async def api_stream(video_id: str, request: Request, format: Optional[str] = None, prefer: Optional[str] = None):
+    pref = "webm" if prefer == "webm" else "m4a"
     try:
-        info = await get_working_stream_info(video_id)
+        info = await get_working_stream_info(video_id, prefer=pref)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"全クライアント失敗: {e}")
 
@@ -844,30 +907,52 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
 
     client = get_http_client()
     req_range = request.headers.get("range")
+    req_start, req_end = _parse_range_header(req_range)
+    total_size = int(info.get("total_size") or 0)
 
-    async def _open_upstream(cur_info: Dict[str, Any]):
-        req_headers = dict(cur_info["headers"] or {})
-        req_headers["Accept-Encoding"] = "identity"
-        if request.method == "HEAD":
-            req_headers["Range"] = "bytes=0-0"
-        elif req_range:
-            req_headers["Range"] = req_range
-        else:
-            req_headers["Range"] = "bytes=0-"
-        return await client.send(client.build_request("GET", cur_info["url"], headers=req_headers), stream=True)
+    async def _open_range(cur_info: Dict[str, Any], s: int, e: Optional[int]):
+        hdrs = dict(cur_info["headers"] or {})
+        hdrs["Accept-Encoding"] = "identity"
+        hdrs["Range"] = f"bytes={s}-{e}" if e is not None else f"bytes={s}-"
+        return await client.send(client.build_request("GET", cur_info["url"], headers=hdrs), stream=True)
+
+    if request.method == "HEAD":
+        upstream = await _open_range(info, 0, 0)
+        if upstream.status_code not in (200, 206):
+            await upstream.aclose()
+            info = await get_working_stream_info(video_id, force_refresh=True, prefer=pref)
+            upstream = await _open_range(info, 0, 0)
+        ct = upstream.headers.get("content-type", info["mime"])
+        cr = upstream.headers.get("content-range", "")
+        t_len = cr.split("/")[-1] if ("/" in cr and cr.split("/")[-1].isdigit()) else upstream.headers.get("content-length", "")
+        await upstream.aclose()
+        hdrs = {"Accept-Ranges": "bytes", "Content-Type": ct, "Access-Control-Allow-Origin": "*", "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges"}
+        if t_len.isdigit():
+            hdrs["Content-Length"] = t_len
+        return Response(status_code=200, headers=hdrs)
+
+    if total_size > 0 and req_start >= total_size:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{total_size}", "Access-Control-Allow-Origin": "*"})
+
+    # オープンエンド要求(bytes=0- 等)かつ総サイズ既知の場合は、1.5MBずつサーバー内で分割取得し途中切断に耐える
+    chunk_sz = 1572864
+    use_resilient_chunking = (req_end is None and total_size > 0)
+    first_end = min(req_start + chunk_sz - 1, total_size - 1) if use_resilient_chunking else req_end
 
     upstream = None
     try:
-        upstream = await _open_upstream(info)
-
+        upstream = await _open_range(info, req_start, first_end)
         if upstream.status_code not in (200, 206):
             code = upstream.status_code
             await upstream.aclose()
             upstream = None
             if code == 416:
                 return Response(status_code=416, headers={"Access-Control-Allow-Origin": "*"})
-            info = await get_working_stream_info(video_id, force_refresh=True)
-            upstream = await _open_upstream(info)
+            info = await get_working_stream_info(video_id, force_refresh=True, prefer=pref)
+            total_size = int(info.get("total_size") or 0)
+            if use_resilient_chunking and total_size > 0:
+                first_end = min(req_start + chunk_sz - 1, total_size - 1)
+            upstream = await _open_range(info, req_start, first_end)
 
         if upstream.status_code not in (200, 206):
             code = upstream.status_code
@@ -889,23 +974,75 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
         "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
     }
 
-    if request.method == "HEAD":
-        total_len = None
-        cr = upstream.headers.get("content-range", "")
-        if "/" in cr and cr.split("/")[-1].isdigit():
-            total_len = cr.split("/")[-1]
-        elif "content-length" in upstream.headers:
-            total_len = upstream.headers["content-length"]
-        if total_len and total_len.isdigit():
-            resp_headers["Content-Length"] = total_len
-        await upstream.aclose()
-        return Response(status_code=200, headers=resp_headers)
+    if use_resilient_chunking:
+        resp_status = 206 if req_range else 200
+        resp_headers["Content-Length"] = str(total_size - req_start)
+        if req_range:
+            resp_headers["Content-Range"] = f"bytes {req_start}-{total_size - 1}/{total_size}"
+        first_was_full = (upstream.status_code == 200 and req_start == 0)
+
+        async def iter_resilient_chunks():
+            cur_up = upstream
+            cur_info = info
+            pos = req_start
+            try:
+                sent_first = 0
+                try:
+                    async for chunk in cur_up.aiter_bytes(chunk_size=65536):
+                        sent_first += len(chunk)
+                        yield chunk
+                except httpx.HTTPError:
+                    pass
+                finally:
+                    await cur_up.aclose()
+                    cur_up = None
+
+                pos += sent_first
+                if first_was_full or pos >= total_size:
+                    return
+
+                while pos < total_size:
+                    end = min(pos + chunk_sz - 1, total_size - 1)
+                    opened = False
+                    for attempt in range(3):
+                        try:
+                            if attempt > 0:
+                                cur_info = await get_working_stream_info(video_id, force_refresh=True, prefer=pref)
+                            cur_up = await _open_range(cur_info, pos, end)
+                            if cur_up.status_code not in (200, 206):
+                                await cur_up.aclose()
+                                cur_up = None
+                                continue
+                            opened = True
+                            sent_here = 0
+                            async for chunk in cur_up.aiter_bytes(chunk_size=65536):
+                                sent_here += len(chunk)
+                                yield chunk
+                            await cur_up.aclose()
+                            cur_up = None
+                            pos += sent_here
+                            if sent_here == 0:
+                                return
+                            break
+                        except httpx.HTTPError:
+                            if cur_up is not None:
+                                await cur_up.aclose()
+                                cur_up = None
+                            if attempt == 2:
+                                return
+                    if not opened:
+                        return
+            finally:
+                if cur_up is not None:
+                    await cur_up.aclose()
+
+        return StreamingResponse(iter_resilient_chunks(), status_code=resp_status, headers=resp_headers)
 
     for h in ("content-length", "content-range"):
         if h in upstream.headers:
             resp_headers[h.title()] = upstream.headers[h]
 
-    async def iter_chunks():
+    async def iter_single():
         try:
             async for chunk in upstream.aiter_bytes(chunk_size=65536):
                 yield chunk
@@ -914,7 +1051,7 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
         finally:
             await upstream.aclose()
 
-    return StreamingResponse(iter_chunks(), status_code=upstream.status_code, headers=resp_headers)
+    return StreamingResponse(iter_single(), status_code=upstream.status_code, headers=resp_headers)
 
 
 @app.get("/health")
@@ -924,6 +1061,7 @@ def health():
         "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
         "has_cookies": _has_cookies(),
         "cookie_init_err": COOKIE_INIT_ERR,
+        "last_good_client": LAST_GOOD_CLIENT,
         "yt_env_keys": [k for k in os.environ.keys() if "COOKIE" in k.upper() or k.upper().startswith("YT_")],
         "time": time.time(),
     }
