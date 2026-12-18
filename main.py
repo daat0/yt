@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import functools
+import glob
 import os
 import re
 import threading
@@ -67,13 +68,14 @@ async def _is_pot_available() -> bool:
 async def lifespan(app: FastAPI):
     get_http_client()
     await _is_pot_available()
+    print(f"Metrolist Backend starting | yt-dlp={getattr(yt_dlp.version, '__version__', 'unknown')} | pot={POT_STATE['ok']}")
     yield
     global HTTP_CLIENT
     if HTTP_CLIENT is not None and not HTTP_CLIENT.is_closed:
         await HTTP_CLIENT.aclose()
 
 
-app = FastAPI(title="Metrolist Ultra Backend", version="3.8", lifespan=lifespan)
+app = FastAPI(title="Metrolist Ultra Backend", version="3.9", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -624,7 +626,7 @@ async def api_playlist(id: str = Query(...)):
 
 
 # ==================================================================
-# ストリーム抽出 & 高安定プロキシ (適応型クライアント + チャンク自動再接続)
+# ストリーム抽出 & 高安定プロキシ (SABR/HLS完全救済 + チャンク自動再接続)
 # ==================================================================
 class _DebugLogger:
     def __init__(self):
@@ -643,8 +645,8 @@ class _DebugLogger:
         self._keep("ERR: " + msg)
 
     def _keep(self, msg: str):
-        keys = ("JS runtimes", "yt_dlp_ejs", "PO Token", "pot", "Challenge", "WARN:", "ERR:", "nsig", "player JS")
-        if any(k in msg for k in keys) and len(self.lines) < 20:
+        keys = ("JS runtimes", "yt_dlp_ejs", "PO Token", "pot", "Challenge", "WARN:", "ERR:", "nsig", "player JS", "SABR")
+        if any(k in msg for k in keys) and len(self.lines) < 25:
             self.lines.append(msg[:200])
 
 
@@ -656,26 +658,19 @@ def _get_stream_attempts() -> List[Tuple[List[str], str]]:
     if _has_cookies():
         base = [
             (["default"], "auto"),
-            (["web_creator"], "auto"),
-            (["mweb"], "auto"),
-            (["tv"], "auto"),
+            (["web_creator", "mweb"], "auto"),
+            (["tv_simply", "tv"], "auto"),
             (["default"], "never"),
-            (["web_creator"], "never"),
-            (["web", "mweb"], "never"),
             (["web_safari"], "never"),
         ]
     else:
         base = [
-            (["android_vr"], "auto"),
-            (["tv"], "auto"),
-            (["web_embedded"], "auto"),
+            (["default"], "auto"),
+            (["tv_simply", "web_embedded"], "auto"),
+            (["tv", "mweb"], "auto"),
             (["visionos"], "auto"),
-            (["mweb", "web"], "auto"),
-            (["android"], "auto"),
-            (["ios"], "auto"),
         ]
 
-    # 直近で成功したクライアントがあれば最優先で最初に試す（初回再生を高速化）
     if LAST_GOOD_CLIENT is not None:
         ordered = [LAST_GOOD_CLIENT]
         for item in base:
@@ -685,11 +680,97 @@ def _get_stream_attempts() -> List[Tuple[List[str], str]]:
     return base
 
 
+def _cleanup_old_hls_files(max_keep: int = 12):
+    try:
+        files = sorted(glob.glob("/tmp/hls_*"), key=os.path.getmtime)
+        for old in files[:-max_keep]:
+            try:
+                os.remove(old)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+async def _materialize_hls(video_id: str, hls_info: Dict[str, Any]) -> Dict[str, Any]:
+    _cleanup_old_hls_files()
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", video_id)
+    out_m4a = f"/tmp/hls_{safe_id}.m4a"
+    out_mp3 = f"/tmp/hls_{safe_id}.mp3"
+
+    for existing, mime, ext in ((out_m4a, "audio/mp4", "m4a"), (out_mp3, "audio/mpeg", "mp3")):
+        if os.path.exists(existing) and os.path.getsize(existing) > 8192:
+            return {
+                "url": f"file://{existing}",
+                "local_path": existing,
+                "mime": mime,
+                "ext": ext,
+                "protocol": "file",
+                "total_size": os.path.getsize(existing),
+                "client": hls_info.get("client", "hls-cache"),
+                "headers": {},
+                "created_at": time.time(),
+                "exp": time.time() + 1800,
+            }
+
+    ua = (hls_info.get("headers") or {}).get("User-Agent", "Mozilla/5.0")
+    cmd1 = [
+        "ffmpeg", "-y", "-user_agent", ua, "-i", hls_info["url"],
+        "-vn", "-c:a", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", out_m4a
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd1, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+    )
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=25.0)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+
+    if proc.returncode == 0 and os.path.exists(out_m4a) and os.path.getsize(out_m4a) > 8192:
+        chosen, mime, ext = out_m4a, "audio/mp4", "m4a"
+    else:
+        try:
+            if os.path.exists(out_m4a):
+                os.remove(out_m4a)
+        except Exception:
+            pass
+        cmd2 = [
+            "ffmpeg", "-y", "-user_agent", ua, "-i", hls_info["url"],
+            "-vn", "-c:a", "libmp3lame", "-b:a", "192k", out_mp3
+        ]
+        proc2 = await asyncio.create_subprocess_exec(
+            *cmd2, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+        )
+        try:
+            await asyncio.wait_for(proc2.wait(), timeout=35.0)
+        except asyncio.TimeoutError:
+            proc2.kill()
+            await proc2.wait()
+            raise RuntimeError("HLS transcode timeout")
+        if proc2.returncode != 0 or not os.path.exists(out_mp3) or os.path.getsize(out_mp3) < 8192:
+            raise RuntimeError("HLS ffmpeg conversion failed")
+        chosen, mime, ext = out_mp3, "audio/mpeg", "mp3"
+
+    return {
+        "url": f"file://{chosen}",
+        "local_path": chosen,
+        "mime": mime,
+        "ext": ext,
+        "protocol": "file",
+        "total_size": os.path.getsize(chosen),
+        "client": f"{hls_info.get('client', 'hls')}+ffmpeg",
+        "headers": {},
+        "created_at": time.time(),
+        "exp": time.time() + 1800,
+    }
+
+
 def _run_ydl_with_clients(
     video_id: str,
     clients: List[str],
     fetch_pot: str = "auto",
-    allow_hls: bool = False,
+    allow_hls: bool = True,
     capture_debug: bool = False,
     prefer: str = "m4a",
     use_pot: bool = True,
@@ -702,17 +783,21 @@ def _run_ydl_with_clients(
     if use_pot:
         extractor_args["youtubepot-bgutilhttp"] = {"base_url": ["http://127.0.0.1:4416"]}
 
+    # 音声単体HTTP -> 音声単体その他 -> 事前マージMP4(format 18救済) -> 最終フォールバック(HLS含む)
     if prefer == "webm":
         fmt = (
-            "bestaudio[vcodec=none][acodec!=none][ext=webm]/bestaudio[vcodec=none][acodec!=none]"
-            if allow_hls
-            else "bestaudio[vcodec=none][acodec!=none][protocol^=http][protocol!=http_dash_segments][ext=webm]/bestaudio[vcodec=none][acodec!=none][protocol^=http][protocol!=http_dash_segments][ext=m4a]/bestaudio[vcodec=none][acodec!=none][protocol^=http][protocol!=http_dash_segments]"
+            "bestaudio[vcodec=none][protocol^=http][protocol!=http_dash_segments][ext=webm]/"
+            "bestaudio[vcodec=none][protocol^=http][protocol!=http_dash_segments][ext=m4a]/"
+            "bestaudio[vcodec=none][protocol^=http][protocol!=http_dash_segments]/"
+            "best[acodec!=?none][protocol^=http][protocol!=http_dash_segments][ext=mp4]/"
+            "bestaudio/best"
         )
     else:
         fmt = (
-            "bestaudio[vcodec=none][acodec!=none][ext=m4a]/bestaudio[vcodec=none][acodec!=none]"
-            if allow_hls
-            else "bestaudio[vcodec=none][acodec!=none][protocol^=http][protocol!=http_dash_segments][ext=m4a]/bestaudio[vcodec=none][acodec!=none][protocol^=http][protocol!=http_dash_segments]"
+            "bestaudio[vcodec=none][protocol^=http][protocol!=http_dash_segments][ext=m4a]/"
+            "bestaudio[vcodec=none][protocol^=http][protocol!=http_dash_segments]/"
+            "best[acodec!=?none][protocol^=http][protocol!=http_dash_segments][ext=mp4]/"
+            "bestaudio/best"
         )
 
     logger = _DebugLogger() if capture_debug else None
@@ -744,8 +829,9 @@ def _run_ydl_with_clients(
                 raise RuntimeError("No stream URL")
             ext = info.get("ext", "m4a")
             proto = info.get("protocol", "")
-            if not allow_hls and (info.get("fragments") or "dash" in proto or "m3u8" in proto or ".m3u8" in stream_url):
-                raise RuntimeError(f"Unsupported segmented/HLS protocol ({proto})")
+            is_hls = bool(info.get("fragments") or "dash" in proto or "m3u8" in proto or ".m3u8" in stream_url)
+            if is_hls and not allow_hls:
+                raise RuntimeError(f"Unsupported HLS/segmented protocol ({proto})")
             mime = "audio/mp4" if ext in ("m4a", "mp4") else ("audio/webm" if ext == "webm" else "audio/mpeg")
             now = time.time()
             return {
@@ -753,6 +839,7 @@ def _run_ydl_with_clients(
                 "mime": mime,
                 "ext": ext,
                 "protocol": proto,
+                "is_hls": is_hls,
                 "total_size": int(info.get("filesize") or info.get("filesize_approx") or 0),
                 "client": f"{','.join(clients)}(pot={fetch_pot})",
                 "headers": info.get("http_headers") or {},
@@ -768,7 +855,8 @@ def _run_ydl_with_clients(
 
 async def _probe_stream(info: Dict[str, Any]) -> Tuple[int, int]:
     req_headers = dict(info["headers"] or {})
-    req_headers["Range"] = "bytes=0-0"
+    if not info.get("is_hls"):
+        req_headers["Range"] = "bytes=0-0"
     req_headers["Accept-Encoding"] = "identity"
     c = get_http_client()
     r = await c.get(info["url"], headers=req_headers)
@@ -797,25 +885,45 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False, pr
                 return cached_item
 
         errors = []
+        hls_candidate: Optional[Dict[str, Any]] = None
+
         for clients, fetch_pot in _get_stream_attempts():
             label = f"{','.join(clients)}(pot={fetch_pot})"
             try:
                 info = await asyncio.to_thread(
-                    _run_ydl_with_clients, video_id, clients, fetch_pot, False, False, prefer, pot_ok
+                    _run_ydl_with_clients, video_id, clients, fetch_pot, True, False, prefer, pot_ok
                 )
                 status, probed_total = await _probe_stream(info)
-                if status in (200, 206):
-                    if probed_total > 0:
-                        info["total_size"] = probed_total
-                    if info["total_size"] > 0 and info["total_size"] < 8192:
-                        errors.append(f"[{label}] file too small ({info['total_size']}B)")
-                        continue
-                    LAST_GOOD_CLIENT = (clients, fetch_pot)
-                    STREAM_CACHE[cache_key] = info
-                    return info
-                errors.append(f"[{label}] upstream HTTP {status}")
+                if status not in (200, 206):
+                    errors.append(f"[{label}] upstream HTTP {status}")
+                    continue
+
+                if info.get("is_hls"):
+                    if hls_candidate is None:
+                        hls_candidate = info
+                    errors.append(f"[{label}] HLS-only({info['protocol']})")
+                    continue
+
+                if probed_total > 0:
+                    info["total_size"] = probed_total
+                if info["total_size"] > 0 and info["total_size"] < 8192:
+                    errors.append(f"[{label}] file too small ({info['total_size']}B)")
+                    continue
+
+                LAST_GOOD_CLIENT = (clients, fetch_pot)
+                STREAM_CACHE[cache_key] = info
+                return info
             except Exception as e:
                 errors.append(f"[{label}] {str(e)[:120]}")
+
+        # 直リンクHTTPが1つも取れなかった場合はHLSをローカルファイル化して救済
+        if hls_candidate is not None:
+            try:
+                mat = await _materialize_hls(video_id, hls_candidate)
+                STREAM_CACHE[cache_key] = mat
+                return mat
+            except Exception as he:
+                errors.append(f"[hls-remux] {str(he)[:120]}")
 
         raise RuntimeError(" | ".join(errors))
 
@@ -840,6 +948,7 @@ async def debug_stream(video_id: str):
                 "extract": "ok",
                 "http_status": status,
                 "total_size": total,
+                "is_hls": info.get("is_hls", False),
                 "ext": info["ext"],
                 "protocol": info["protocol"],
                 "mime": info["mime"],
@@ -881,6 +990,44 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"全クライアント失敗: {e}")
 
+    req_range = request.headers.get("range")
+    req_start, req_end = _parse_range_header(req_range)
+
+    # HLSからローカルファイル化された場合はファイルから直接Range配信
+    if info.get("local_path") and os.path.exists(info["local_path"]):
+        fpath = info["local_path"]
+        fsize = os.path.getsize(fpath)
+        if request.method == "HEAD":
+            return Response(status_code=200, headers={
+                "Accept-Ranges": "bytes", "Content-Type": info["mime"],
+                "Content-Length": str(fsize), "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+            })
+        if req_start >= fsize:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{fsize}", "Access-Control-Allow-Origin": "*"})
+        end = min(req_end, fsize - 1) if req_end is not None else fsize - 1
+        length = end - req_start + 1
+        hdrs = {
+            "Accept-Ranges": "bytes", "Content-Type": info["mime"],
+            "Content-Length": str(length), "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+        }
+        if req_range:
+            hdrs["Content-Range"] = f"bytes {req_start}-{end}/{fsize}"
+
+        async def iter_file():
+            with open(fpath, "rb") as fp:
+                fp.seek(req_start)
+                rem = length
+                while rem > 0:
+                    data = fp.read(min(65536, rem))
+                    if not data:
+                        break
+                    rem -= len(data)
+                    yield data
+
+        return StreamingResponse(iter_file(), status_code=206 if req_range else 200, headers=hdrs)
+
     if format == "mp3":
         if request.method == "HEAD":
             return Response(status_code=200, headers={"Content-Type": "audio/mpeg", "Access-Control-Allow-Origin": "*"})
@@ -906,8 +1053,6 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
         return StreamingResponse(iter_mp3(), media_type="audio/mpeg", headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
 
     client = get_http_client()
-    req_range = request.headers.get("range")
-    req_start, req_end = _parse_range_header(req_range)
     total_size = int(info.get("total_size") or 0)
 
     async def _open_range(cur_info: Dict[str, Any], s: int, e: Optional[int]):
@@ -934,7 +1079,6 @@ async def api_stream(video_id: str, request: Request, format: Optional[str] = No
     if total_size > 0 and req_start >= total_size:
         return Response(status_code=416, headers={"Content-Range": f"bytes */{total_size}", "Access-Control-Allow-Origin": "*"})
 
-    # オープンエンド要求(bytes=0- 等)かつ総サイズ既知の場合は、1.5MBずつサーバー内で分割取得し途中切断に耐える
     chunk_sz = 1572864
     use_resilient_chunking = (req_end is None and total_size > 0)
     first_end = min(req_start + chunk_sz - 1, total_size - 1) if use_resilient_chunking else req_end
