@@ -26,7 +26,7 @@ COOKIE_INIT_ERR = ""
 STREAM_CACHE: Dict[str, Dict[str, Any]] = {}
 STREAM_LOCKS: Dict[str, asyncio.Lock] = {}
 HTTP_CLIENT: Optional[httpx.AsyncClient] = None
-LAST_GOOD_CLIENT: Optional[Tuple[List[str], str]] = None
+LAST_GOOD_CLIENT: Optional[Tuple[List[str], str, bool]] = None
 POT_STATE: Dict[str, Any] = {"ok": False, "checked_at": 0.0}
 YDL_SEMAPHORE = asyncio.Semaphore(2)
 
@@ -69,14 +69,14 @@ async def _is_pot_available() -> bool:
 async def lifespan(app: FastAPI):
     get_http_client()
     await _is_pot_available()
-    print(f"Metrolist Backend starting | yt-dlp={getattr(yt_dlp.version, '__version__', 'unknown')} | pot={POT_STATE['ok']}", flush=True)
+    print(f"Metrolist Backend starting | yt-dlp={getattr(yt_dlp.version, '__version__', 'unknown')} | pot={POT_STATE['ok']} | cookies={_has_cookies()}", flush=True)
     yield
     global HTTP_CLIENT
     if HTTP_CLIENT is not None and not HTTP_CLIENT.is_closed:
         await HTTP_CLIENT.aclose()
 
 
-app = FastAPI(title="Metrolist Ultra Backend", version="3.11", lifespan=lifespan)
+app = FastAPI(title="Metrolist Ultra Backend", version="3.12", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -627,7 +627,7 @@ async def api_playlist(id: str = Query(...)):
 
 
 # ==================================================================
-# ストリーム抽出 & 高安定プロキシ (実績クライアント優先 + 同時キャッシュ + HLS救済)
+# ストリーム抽出 & 高安定プロキシ (Cookie干渉回避: Cookie無しPOT優先)
 # ==================================================================
 class _DebugLogger:
     def __init__(self):
@@ -655,30 +655,27 @@ def _has_cookies() -> bool:
     return os.path.exists(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 0
 
 
-def _get_stream_attempts() -> List[Tuple[List[str], str]]:
+def _get_stream_attempts() -> List[Tuple[List[str], str, bool]]:
+    # (clients, fetch_pot, use_cookies)
+    # ※ Cookieとbgutil PO Tokenの併用はYouTube側でSABR/フォーマット欠落の原因になるため、
+    #   まずCookieなし(use_cookies=False) + POT優先で試し、Cookieありは年齢制限等の保険として最後に回す。
+    base: List[Tuple[List[str], str, bool]] = [
+        (["android_vr"], "auto", False),
+        (["default"], "auto", False),
+        (["tv"], "auto", False),
+        (["web_embedded"], "auto", False),
+        (["visionos"], "auto", False),
+        (["mweb", "web"], "auto", False),
+        (["android"], "auto", False),
+        (["ios"], "auto", False),
+    ]
     if _has_cookies():
-        base = [
-            (["default"], "never"),
-            (["web_creator"], "never"),
-            (["web", "mweb"], "never"),
-            (["tv"], "never"),
-            (["web_safari"], "never"),
-            (["default"], "auto"),
-            (["web_creator"], "auto"),
-            (["mweb"], "auto"),
-        ]
-    else:
-        # 実績ベース(13:04時点で全曲成功した構成)を全て維持
-        base = [
-            (["android_vr"], "auto"),
-            (["web_embedded"], "auto"),
-            (["tv"], "auto"),
-            (["visionos"], "auto"),
-            (["mweb", "web"], "auto"),
-            (["android"], "auto"),
-            (["ios"], "auto"),
-            (["default"], "auto"),
-        ]
+        base.extend([
+            (["default"], "auto", True),
+            (["web_creator"], "auto", True),
+            (["mweb"], "auto", True),
+            (["default"], "never", True),
+        ])
 
     if LAST_GOOD_CLIENT is not None:
         ordered = [LAST_GOOD_CLIENT]
@@ -821,6 +818,7 @@ def _run_ydl_with_clients(
     capture_debug: bool = False,
     prefer: str = "m4a",
     use_pot: bool = True,
+    use_cookies: bool = False,
 ) -> Dict[str, Any]:
     yt_args: Dict[str, Any] = {"fetch_pot": [fetch_pot if use_pot else "never"]}
     if clients != ["default"]:
@@ -861,7 +859,8 @@ def _run_ydl_with_clients(
     }
     if logger:
         ydl_opts["logger"] = logger
-    if _has_cookies():
+    ck_active = bool(use_cookies and _has_cookies())
+    if ck_active:
         ydl_opts["cookiefile"] = COOKIE_PATH
     proxy_url = os.environ.get("YT_PROXY", "").strip()
     if proxy_url:
@@ -880,7 +879,7 @@ def _run_ydl_with_clients(
                 raise RuntimeError(f"Unsupported HLS/segmented protocol ({proto})")
             mime = "audio/mp4" if ext in ("m4a", "mp4") else ("audio/webm" if ext == "webm" else "audio/mpeg")
             now = time.time()
-            label = f"{','.join(clients)}(pot={fetch_pot})"
+            label = f"{','.join(clients)}(pot={fetch_pot},ck={int(ck_active)})"
             hdrs = info.get("http_headers") or {}
             sibling_ext = "m4a" if prefer == "webm" else "webm"
             sibling = None if is_hls else _extract_sibling_candidate(info, sibling_ext, hdrs, label)
@@ -957,11 +956,11 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False, pr
         hls_candidate: Optional[Dict[str, Any]] = None
 
         async with YDL_SEMAPHORE:
-            for clients, fetch_pot in _get_stream_attempts():
-                label = f"{','.join(clients)}(pot={fetch_pot})"
+            for clients, fetch_pot, use_ck in _get_stream_attempts():
+                label = f"{','.join(clients)}(pot={fetch_pot},ck={int(use_ck and _has_cookies())})"
                 try:
                     info = await asyncio.to_thread(
-                        _run_ydl_with_clients, video_id, clients, fetch_pot, True, False, prefer, pot_ok
+                        _run_ydl_with_clients, video_id, clients, fetch_pot, True, False, prefer, pot_ok, use_ck
                     )
                     status, probed_total = await _probe_stream(info)
                     if status not in (200, 206):
@@ -982,7 +981,7 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False, pr
 
                     sibling = info.pop("sibling", None)
                     sibling_ext = info.pop("sibling_ext", "")
-                    LAST_GOOD_CLIENT = (clients, fetch_pot)
+                    LAST_GOOD_CLIENT = (clients, fetch_pot, use_ck)
                     STREAM_CACHE[cache_key] = info
                     print(f"[STREAM OK] {video_id} ({prefer}) -> {label} ext={info['ext']} size={info['total_size']}", flush=True)
                     if sibling and sibling_ext:
@@ -1000,7 +999,7 @@ async def get_working_stream_info(video_id: str, force_refresh: bool = False, pr
             except Exception as he:
                 errors.append(f"[hls-remux] {str(he)[:120]}")
 
-        print(f"[STREAM FAIL] {video_id} ({prefer}): {' | '.join(errors)[:300]}", flush=True)
+        print(f"[STREAM FAIL] {video_id} ({prefer}): {' | '.join(errors)[:1000]}", flush=True)
         raise RuntimeError(" | ".join(errors))
 
 
@@ -1009,12 +1008,12 @@ async def debug_stream(video_id: str):
     pot_ok = await _is_pot_available()
     results = []
     verbose_sample: List[str] = []
-    for idx, (clients, fetch_pot) in enumerate(_get_stream_attempts()):
-        label = f"{','.join(clients)}(pot={fetch_pot})"
+    for idx, (clients, fetch_pot, use_ck) in enumerate(_get_stream_attempts()):
+        label = f"{','.join(clients)}(pot={fetch_pot},ck={int(use_ck and _has_cookies())})"
         cap = (idx == 0)
         try:
             info = await asyncio.to_thread(
-                _run_ydl_with_clients, video_id, clients, fetch_pot, True, cap, "m4a", pot_ok
+                _run_ydl_with_clients, video_id, clients, fetch_pot, True, cap, "m4a", pot_ok, use_ck
             )
             if cap:
                 verbose_sample = info.get("debug_logs", [])
